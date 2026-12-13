@@ -1,0 +1,65 @@
+--- a/third_party/ggml/src/ggml-cpu/arch/arm/quants.c
++++ b/third_party/ggml/src/ggml-cpu/arch/arm/quants.c
+@@ -4344,3 +4344,7 @@
+     ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
+ #endif
+ }
++
++#ifdef GGML_GSQ_PAIR
++#include "gsq-pair.h"
++#endif
+--- a/third_party/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/third_party/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1163,3 +1163,7 @@
+ // ggml_compute_forward_mul_mat
+ 
++#if defined(GGML_GSQ_PAIR)
++extern bool gsq_pair_rows(int,int,int,const char *,size_t,const void *,const void *,float *,float *);
++#endif
++
+ static void ggml_compute_forward_mul_mat_one_chunk(
+@@ -1206,3 +1210,12 @@
+     const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
+ 
++#if defined(GGML_GSQ_PAIR) && (GGML_GSQ_PAIR & 1)
++    if (!params->use_ref && type == GGML_TYPE_Q5_K && ne11 == 2 && ne12 == 1 && ne13 == 1 &&
++        ir1_start == 0 && ir1_end == 2 && nb0 == sizeof(float) && ne00 == 2048) {
++        if (gsq_pair_rows(type, ne00, ir0_end-ir0_start, (const char *)src0->data + ir0_start*nb01, nb01,
++                          wdata, (const char *)wdata + src1_col_stride, (float *)dst->data + ir0_start,
++                          (float *)((char *)dst->data + nb1) + ir0_start)) return;
++    }
++#endif
++
+     // attempt to reduce false-sharing (does not seem to make a difference)
+@@ -1726,3 +1739,24 @@
+ 
++#if defined(GGML_GSQ_PAIR) && (GGML_GSQ_PAIR & 2)
++            // Use the existing expert grouping; ranks may differ between positions.
++            if (!params->use_ref && ne12 == 2 && cne1 == 2 && ir1_start == 0 && ir1_end == 2 &&
++                ir0_start < ir0_end && nb0 == sizeof(float) && vec_dot_type == GGML_TYPE_Q8_K &&
++                (ne00 == 512 || ne00 == 2048)) {
++                const struct mmid_row_mapping a = MMID_MATRIX_ROW(cur_a, 0);
++                const struct mmid_row_mapping b = MMID_MATRIX_ROW(cur_a, 1);
++                const bool packed = src1_cont || src1->type != vec_dot_type;
++                const size_t ds = packed ? row_size : nb11;
++                const size_t dt = packed ? ne11*row_size : nb12;
++                if (a.i2 != b.i2 && gsq_pair_rows(src0->type, ne00, ir0_end-ir0_start,
++                        src0_cur + ir0_start*nb01, nb01,
++                        (const char *)wdata + (a.i1 % ne11)*ds + a.i2*dt,
++                        (const char *)wdata + (b.i1 % ne11)*ds + b.i2*dt,
++                        (float *)((char *)dst->data + a.i1*nb1 + a.i2*nb2) + ir0_start,
++                        (float *)((char *)dst->data + b.i1*nb1 + b.i2*nb2) + ir0_start)) {
++                    goto gsq_chunk_done;
++                }
++            }
++#endif
++
+             ggml_compute_forward_mul_mat_id_one_chunk(
+                 dst, src0, src1, ids, cur_a,
+@@ -1730,3 +1764,6 @@
+                 src0_cur, matrix_rows, row_size, src1_cont, wdata
+             );
++#if defined(GGML_GSQ_PAIR) && (GGML_GSQ_PAIR & 2)
++gsq_chunk_done: ;
++#endif
+ 

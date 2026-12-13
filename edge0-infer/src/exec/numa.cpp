@@ -1,0 +1,159 @@
+#include "exec/numa.h"
+#include <limits>
+#include <string_view>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include "ggml-backend-impl.h"
+#include "platform/numa.h"
+#include <condition_variable>
+#include <future>
+#include <thread>
+#endif
+
+namespace edge0::exec {
+namespace {
+thread_local std::shared_ptr<NumaLane> active;
+Error unsupported(std::string why) { return {ErrorCategory::unsupported, "Strict NUMA: " + why}; }
+template<typename T> bool number(std::string_view s, T& value) {
+    if (s.empty()) return false;
+    value = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9' || value > (std::numeric_limits<T>::max()-(c-'0'))/10) return false;
+        value = value*10+(c-'0');
+    }
+    return true;
+}
+}
+Result<NumaLayout> parse_numa_split(const std::string& text, std::size_t layers) {
+    std::string_view s(text);
+    auto a = s.find(':'), b = a == s.npos ? s.npos : s.find(':', a + 1);
+    NumaLayout layout{};
+    if (b == s.npos || !number(s.substr(0,a), layout.first) || !number(s.substr(a+1,b-a-1), layout.second) ||
+        !number(s.substr(b+1), layout.split) || layout.first == layout.second || layout.split == 0 || layout.split >= layers)
+        return Error{ErrorCategory::invalid_argument,"numa_split expects FIRST_NODE:SECOND_NODE:SPLIT with distinct nodes and 0 < SPLIT < layer count"};
+    return layout;
+}
+NumaAllocation::NumaAllocation(const std::shared_ptr<NumaSplit>& split, std::size_t layer) : previous_(std::move(active)) {
+    active = split ? split->lanes_[layer >= split->layout_.split] : nullptr;
+}
+NumaAllocation::~NumaAllocation() { active = std::move(previous_); }
+const std::shared_ptr<NumaLane>& NumaAllocation::current() { return active; }
+
+#if defined(__linux__) && !defined(__ANDROID__)
+namespace {
+thread_local std::string alloc_failure;
+}
+struct NumaLane::Impl {
+    platform::NumaNode node;
+    std::weak_ptr<Backend> owner;
+    ggml_backend_buffer_type type{};
+    std::thread worker;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::function<void()> pending;
+    bool stop = false;
+    std::map<int, platform::BackendFacility> facilities;
+
+    ~Impl() {
+        if (!worker.joinable()) return;
+        { std::lock_guard<std::mutex> lock(mutex); stop = true; }
+        ready.notify_one(); worker.join();
+    }
+    template<class F> auto invoke(F fn) {
+        auto task = std::make_shared<std::packaged_task<decltype(fn())()>>(std::move(fn));
+        auto result = task->get_future();
+        // Initialization is single-threaded; all later calls hold the logical backend's mutex.
+        { std::lock_guard<std::mutex> lock(mutex); pending = [task] { (*task)(); }; }
+        ready.notify_one(); return result.get();
+    }
+    Status start(const std::shared_ptr<Backend>& backend, int id) {
+        owner = backend;
+        if (auto why=node.discover(id); !why.empty()) return unsupported(why);
+        type = *ggml_backend_cpu_buffer_type();
+        type.context = this; type.device = backend->facility->device();
+        type.iface.alloc_buffer = allocate;
+        worker = std::thread([this] {
+            for (;;) {
+                std::function<void()> job;
+                { std::unique_lock<std::mutex> lock(mutex);
+                  ready.wait(lock,[&]{ return stop || pending; });
+                  if (stop) return;
+                  job.swap(pending); }
+                job();
+            }
+        });
+        return invoke([&]() -> Status {
+            if (auto why=node.bind_thread(); !why.empty()) return unsupported(why);
+            // Probe page binding and residency before the loader starts reading weights.
+            auto* probe = allocate(&type, 1);
+            if (!probe) return unsupported(alloc_failure);
+            ggml_backend_buffer_free(probe); return {};
+        });
+    }
+    static ggml_backend_buffer_t allocate(ggml_backend_buffer_type_t buft, std::size_t size) {
+        auto& lane = *static_cast<Impl*>(buft->context);
+        std::size_t bytes=0;
+        auto* ptr=lane.node.allocate(size,bytes,alloc_failure);
+        if (!ptr) return nullptr;
+        auto* buffer=ggml_backend_cpu_buffer_from_ptr(ptr,bytes);
+        buffer->iface.free_buffer=[](ggml_backend_buffer_t b){ platform::NumaNode::release(b->context,b->size); };
+        return buffer;
+    }
+};
+NumaLane::NumaLane() : impl_(new Impl) {}
+Status NumaLane::bind_loader_thread() const {
+    if (auto why = impl_->node.bind_thread(); !why.empty()) return unsupported(why);
+    return {};
+}
+ggml_backend_buffer_type_t NumaLane::buffer_type() const { return &impl_->type; }
+Error NumaLane::allocation_error() const { return {ErrorCategory::backend_error,"Strict NUMA: " + (alloc_failure.empty() ? "workspace allocation failed" : alloc_failure)}; }
+bool NumaLane::matches(const std::shared_ptr<Backend>& b) const { return b == impl_->owner.lock(); }
+Result<ggml_status> NumaLane::compute(const Backend& logical, ggml_cgraph* graph, ggml_cgraph* empty) {
+    const int threads = logical.facility->cpu_threads();
+    return impl_->invoke([&]() -> Result<ggml_status> {
+        auto& facility=impl_->facilities[threads];
+        if (!facility) {
+            // Newly created pthread workers inherit this dispatcher's affinity and memory policy.
+            auto made=platform::BackendFacility::create("CPU",{threads,threads});
+            if (!made.first) return unsupported(made.second);
+            facility=std::move(made.first);
+        }
+        auto status=ggml_backend_graph_compute_async(facility.handle(),graph);
+        return logical.confirm(facility.handle(),empty) ? status : GGML_STATUS_FAILED;
+    });
+}
+#else
+struct NumaLane::Impl {};
+NumaLane::NumaLane() = default;
+Status NumaLane::bind_loader_thread() const { return unsupported("requires Linux"); }
+ggml_backend_buffer_type_t NumaLane::buffer_type() const { return nullptr; }
+Error NumaLane::allocation_error() const { return unsupported("requires Linux"); }
+bool NumaLane::matches(const std::shared_ptr<Backend>&) const { return false; }
+Result<ggml_status> NumaLane::compute(const Backend&,ggml_cgraph*,ggml_cgraph*) { return allocation_error(); }
+#endif
+NumaLane::~NumaLane() = default;
+Result<std::shared_ptr<NumaSplit>> NumaSplit::create(const std::string& text,std::size_t layers,const Stages& stages) {
+    if (text == "off") return std::shared_ptr<NumaSplit>{};
+    auto parsed=parse_numa_split(text,layers); if (!parsed) return parsed.error();
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (!stages.prefill || stages.mixed() || !stages.prefill->facility || !*stages.prefill->facility ||
+        ggml_backend_get_default_buffer_type(stages.prefill->handle()) != ggml_backend_cpu_buffer_type() ||
+        std::string(ggml_backend_dev_name(stages.prefill->facility->device())) != "CPU")
+        return unsupported("requires the same CPU backend for both stages");
+    auto reg=ggml_backend_dev_backend_reg(stages.prefill->facility->device());
+    auto features=reinterpret_cast<ggml_backend_get_features_t>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_get_features"));
+    auto is_numa=reinterpret_cast<bool(*)()>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_cpu_is_numa"));
+    if (!features || !is_numa || is_numa()) return unsupported("requires GGML without global NUMA scheduling");
+    for (auto* f=features(reg); f && f->name; ++f) if (std::string_view(f->name)=="OPENMP") return unsupported("requires GGML_OPENMP=OFF");
+    auto result=std::shared_ptr<NumaSplit>(new NumaSplit(parsed.value()));
+    try {
+        for (int i=0;i<2;++i) {
+            auto& lane=result->lanes_[i]; lane=std::shared_ptr<NumaLane>(new NumaLane);
+            if (auto e=lane->impl_->start(stages.prefill,i ? parsed.value().second : parsed.value().first)) return *e;
+        }
+    } catch (const std::system_error& e) { return unsupported(e.what()); }
+    return result;
+#else
+    (void)stages; return unsupported("requires Linux");
+#endif
+}
+}
