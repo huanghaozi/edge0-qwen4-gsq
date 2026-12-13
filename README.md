@@ -52,7 +52,10 @@ bash tools/gsq.sh benchmark "$model" --length-627 --batch audit
 
 ## 4. 逐矩阵测量
 
+从 v0.3.1 起，N2 包默认 `GSQ_SVE=iq3 GSQ_PAIR=3`。128 位 SVE2 仅用于单位置 IQ3_S，其他向量长度回退。单位置 IQ2 和 Q5_K 保持原版；双位置专家用 I8MM，词表用共享解包 SDOT。N2 三轮热缓存微测中 IQ3_S 的 512/2048 行宽中位吞吐比分别为 1.229/1.254；不是整个模型的加速比。`dot-check` 仍比较所有候选，不代表全部启用。源码对照可用 `GSQ_SVE=0 GSQ_PAIR=3` 复现原派发，`GSQ_SVE=1` 强制全部 IQ 候选仅供实验。
+
 ```bash
+./bin/policy-check  # N2 v0.3.1 only: 128-bit VL selects IQ3_S (8192 calls); other types 0
 base=/storage/models/gsq/base.gguf
 bash tools/gsq.sh matrix --model "$base" --list
 bash tools/gsq.sh matrix --model "$base" --tensor output.weight --tensor blk.0.attn_qkv_gate.weight --threads 16 --warmup 3 --iters 20 > /storage/tmp/matrix.csv

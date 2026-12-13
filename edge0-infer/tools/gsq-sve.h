@@ -78,8 +78,19 @@ static inline float gsq_dot_block(int type, const void * data, const int8_t * q8
     return (float)svaddv_s32(w,svadd_s32_x(w,a,b));
 }
 
+// On N2 the 128-bit gathers beat stock only for the 4-byte IQ3_S grids.
+// Keep the all-format microbenchmark independent of the production policy.
+#ifdef GGML_GSQ_IQ3_ONLY
+#define GSQ_USE_SVE(TYPE) ((TYPE)==GGML_TYPE_IQ3_S && svcntb()==16)
+#else
+#define GSQ_USE_SVE(TYPE) (svcntb()==16)
+#endif
+#ifndef GSQ_DOT_HIT
+#define GSQ_DOT_HIT(TYPE) ((void)0)
+#endif
 #define GSQ_TRY_N2(TYPE, FACTOR) do { \
-    if (svcntb()==16) { \
+    if (GSQ_USE_SVE(TYPE)) { \
+        GSQ_DOT_HIT(TYPE); \
         float sum=0; \
         for(int i=0;i<nb;i++) { \
             const float scale=GGML_CPU_FP16_TO_FP32(x[i].d)*y[i].d; \

@@ -30,16 +30,20 @@ cc -O3 -mcpu=neoverse-n2 -ffunction-sections -fdata-sections -Wl,--gc-sections \
 "$out/dot-check" 500 | tee "$out/kernel.txt"
 cflags=-mtune=neoverse-n2
 if [[ ${GSQ_PAIR_STATS:-0} == 1 ]]; then cflags+=' -DGGML_GSQ_PAIR_STATS=1'; fi
-case ${GSQ_PAIR:-0} in
+GSQ_PAIR=${GSQ_PAIR:-3}
+case $GSQ_PAIR in
     0) ;;
     1|2|3) cflags+=" -DGGML_GSQ_PAIR=$GSQ_PAIR" ;;
     *) echo 'GSQ_PAIR: 0=off, 1=Q5, 2=experts, 3=both' >&2; exit 2 ;;
 esac
 if [[ ${GSQ_Q5:-0} == 1 ]]; then cflags+=' -DGGML_GSQ_Q5_LANES=1'; fi
-if [[ ${GSQ_SVE:-0} == 1 ]]; then
-    grep -q 'candidate=SVE2' "$out/kernel.txt" || exit 2
-    cflags+=' -DGGML_GSQ_N2=1'
-fi
+case ${GSQ_SVE:-iq3} in
+    0) ;;
+    iq3) cflags+=' -DGGML_GSQ_N2=1 -DGGML_GSQ_IQ3_ONLY=1' ;;
+    1|all) cflags+=' -DGGML_GSQ_N2=1' ;;
+    *) echo 'GSQ_SVE: 0=stock, iq3=IQ3_S only, 1/all=all IQ candidates' >&2; exit 2 ;;
+esac
+echo "N2 flags: $cflags" | tee "$out/dispatch.txt"
 cmake -S "$root" -B "$out/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
     -DMOE_BUILD_TESTS=OFF -DMOE_BUILD_EXAMPLES=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
     -DGGML_CCACHE=OFF -DGGML_CPU_ARM_ARCH=armv9-a+dotprod+i8mm+bf16 -DCMAKE_CXX_FLAGS="$cflags" \

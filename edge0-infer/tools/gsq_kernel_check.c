@@ -1,7 +1,13 @@
 // Standalone A/B: the original GGML ARM functions and candidate share compiler flags.
 #include <time.h>
+#ifdef GSQ_CHECK_POLICY
+static unsigned hits[256];
+#define GSQ_DOT_HIT(TYPE) (++hits[TYPE])
+#define GGML_GSQ_N2 1
+#define GGML_GSQ_IQ3_ONLY 1
+#endif
 #include "ggml-cpu/arch/arm/quants.c"
-#ifdef __ARM_FEATURE_SVE2
+#if defined(__ARM_FEATURE_SVE2) && !defined(GSQ_CHECK_POLICY)
 #undef GSQ_TRY_N2
 #include "gsq-sve.h"
 #endif
@@ -14,7 +20,7 @@ static __attribute__((noinline)) void NAME(int n,float *s,size_t bs,const void *
     GSQ_TRY_N2(GGML_TYPE_##TYPE,FACTOR); \
     ggml_vec_dot_##NAME##_q8_K(n,s,bs,vx,bx,vy,by,nrc); \
 }
-#ifdef __ARM_FEATURE_SVE2
+#if defined(__ARM_FEATURE_SVE2) && !defined(GSQ_CHECK_POLICY)
 PAIR(iq2_xxs,IQ2_XXS,0.125f)
 PAIR(iq2_xs,IQ2_XS,0.125f)
 PAIR(iq2_s,IQ2_S,0.125f)
@@ -37,13 +43,16 @@ static double run(dot_fn dot,int n,int loops,const uint8_t *weights,int bytes,bl
 }
 
 int main(int argc,char **argv) {
+#ifdef GSQ_CHECK_POLICY
+    if(argc!=1) {fprintf(stderr,"policy-check takes no arguments; use dot-check for timing\n");return 2;}
+#endif
     int loops=argc>1?atoi(argv[1]):0;
 #ifdef __ARM_FEATURE_SVE2
     printf("VL=%lu bits; candidate=%s\n",(unsigned long)svcntb()*8,svcntb()==16?"SVE2":"stock");
 #endif
     struct family {const char *name; int bytes;dot_fn old,fast;int type;} types[]={
 #define ROW(T,U,V) {#T,sizeof(block_##T),ggml_vec_dot_##T##_q8_K,U,GGML_TYPE_##V}
-#ifdef __ARM_FEATURE_SVE2
+#if defined(__ARM_FEATURE_SVE2) && !defined(GSQ_CHECK_POLICY)
 #define IQ(T,U) ROW(T,T,U)
 #else
 #define IQ(T,U) ROW(T,ggml_vec_dot_##T##_q8_K,U)
@@ -107,5 +116,12 @@ int main(int argc,char **argv) {
         }
         free(weights);
     }
+#ifdef GSQ_CHECK_POLICY
+    for(int t=0;t<count;++t) {
+        const unsigned expected=types[t].type==GGML_TYPE_IQ3_S && svcntb()==16 ? 4*512*4 : 0;
+        printf("dispatch %s SVE2 calls=%u expected=%u\n",types[t].name,hits[types[t].type],expected);
+        if(hits[types[t].type]!=expected) return 5;
+    }
+#endif
     printf("%d single and %d shared results passed\n",count*2048,count*4096);return 0;
 }

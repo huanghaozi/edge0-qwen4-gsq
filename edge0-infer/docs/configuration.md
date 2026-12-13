@@ -147,7 +147,8 @@ These are experimental Linux CPU options; single-node tests validate the
 math and failure paths, not dual-node throughput. For Windows MinGW builds,
 use an ASCII-only checkout path. Use Python 3.9 or newer for these tools.
 `GSQ_PAIR` selects stock (0), Q5_K dual SDOT (1), shared experts I8MM (2),
-or both (3). `GSQ_SVE=1` enables the optional SVE2 IQ path at 128-bit VL.
+or both (3, default). `GSQ_SVE=iq3` (default) selects only IQ3_S at 128-bit VL.
+`GSQ_SVE=0` restores stock single-row IQ kernels; `GSQ_SVE=1` tests all IQ candidates.
 `GSQ_Q5=1` selects a separate single-row Q5_K variant. Microbenchmarks do not
 predict end-to-end performance. Validate the actual target CPU and memory
 placement before deployment. There is no verified 20 tokens/s server result.

@@ -24,7 +24,7 @@ package() {
     local pkg="$work/$name"
     mkdir -p "$pkg"/{bin,tools/assets,tests/fixtures/bench,licenses}
     cp "$dir/bin/"{edge0-infer,edge0-matrix-bench} "$pkg/bin/"
-    if [[ -f $dir/dot-check ]]; then cp "$dir/dot-check" "$pkg/bin/"; fi
+    if [[ -f $dir/dot-check ]]; then cp "$dir/dot-check" "$dir/policy-check" "$pkg/bin/"; fi
     cp "$root/tools/"{gsq.sh,gsq_env.sh,gsq_single_node.py,qwen4_bench.py,fetch_gsq.py} "$pkg/tools/"
     cp "$root/tools/assets/"{qwen4_gsq,asset_common,check_assets,format_gguf}.py "$pkg/tools/assets/"
     cp -R "$root/tools/validation" "$pkg/tools/"
@@ -51,11 +51,13 @@ if [[ $arch == aarch64 ]]; then
     for name in gsq-n2 gsq-pair; do patch --batch -d "$work/src" -p1 < "$root/tools/$name.patch"; done
     ggml="$work/src/third_party/ggml"
     cp "$root/tools/"{gsq-sve,gsq-pair}.h "$ggml/src/ggml-cpu/arch/arm/"
-    flags='-mcpu=neoverse-n2 -DGGML_GSQ_PAIR=3'
+    flags='-mcpu=neoverse-n2 -DGGML_GSQ_PAIR=3 -DGGML_GSQ_N2=1 -DGGML_GSQ_IQ3_ONLY=1'
     build "$work/src" "$work/n2" -DGGML_CPU_ARM_ARCH=armv9-a+dotprod+i8mm+bf16 "-DCMAKE_C_FLAGS=$flags" "-DCMAKE_CXX_FLAGS=$flags"
     "${CC:-cc}" -O3 -mcpu=neoverse-n2 -ffunction-sections -fdata-sections -Wl,--gc-sections -I"$ggml/include" -I"$ggml/src" -I"$ggml/src/ggml-cpu" "$root/tools/gsq_kernel_check.c" -lm -o "$work/n2/dot-check"
+    "${CC:-cc}" -O3 -mcpu=neoverse-n2 -DGSQ_CHECK_POLICY -ffunction-sections -fdata-sections -Wl,--gc-sections -I"$ggml/include" -I"$ggml/src" -I"$ggml/src/ggml-cpu" "$root/tools/gsq_kernel_check.c" -lm -o "$work/n2/policy-check"
     if grep -qw sve2 /proc/cpuinfo && grep -qw i8mm /proc/cpuinfo && grep -qw bf16 /proc/cpuinfo; then
         "$work/n2/dot-check"
+        "$work/n2/policy-check"
         "$work/n2/bin/moe_test_exec_rows"
     fi
     package "$work/n2" neoverse-n2
