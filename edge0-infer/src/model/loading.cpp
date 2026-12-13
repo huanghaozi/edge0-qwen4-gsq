@@ -200,8 +200,16 @@ Result<std::shared_ptr<LoadedModel>> load(const LoadRequest& request, const Adap
             return Error{ErrorCategory::invalid_argument,"Unknown model option: "+option.first};
     }
     if (auto error=validate_context_options(declaration.value(),request.options,request.context)) return *error;
-    const auto split = request.options.find("numa_split");
-    const bool strict_numa = split != request.options.end() && split->second != "off";
+    auto options=request.options;
+    for (const auto& option : declaration.value().configuration)
+        options.emplace(option.name,option.default_value);
+    const auto split = options.find("numa_split");
+    if (split!=options.end() && split->second=="auto") {
+        split->second=exec::automatic_numa_split(assets.value().definition.layer_count,resolved_stages);
+        if (split->second=="off" && options.count("tensor_parallel") && options.at("tensor_parallel")!="off")
+            return Error{ErrorCategory::unsupported,"tensor_parallel requires two NUMA nodes with allowed CPUs and memory"};
+    }
+    const bool strict_numa = split != options.end() && split->second != "off";
     if (strict_numa) {
         auto layout = exec::parse_numa_split(split->second, assets.value().definition.layer_count);
         if (!layout) return layout.error();
@@ -255,8 +263,7 @@ Result<std::shared_ptr<LoadedModel>> load(const LoadRequest& request, const Adap
     result->stages = resolved_stages;
     result->mixed = std::move(mixed);
     result->estimate = accounted;
-    for (const auto& option : declaration.value().configuration)
-        result->options[option.name] = request.options.count(option.name) ? request.options.at(option.name) : option.default_value;
+    result->options=std::move(options);
     if (strict_numa || result->stages.mixed()) {
         auto error = strict_numa ? load_numa_weights(*result, declaration.value()) : load_mixed_weights(*result, declaration.value());
         if (error) return *error;

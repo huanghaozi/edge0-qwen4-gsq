@@ -482,10 +482,13 @@ public:
         const auto tp=opts.count("tensor_parallel")?opts.at("tensor_parallel"):"off";
         if(tp!="off") {
             if(tp!="head" && tp!="dense") return Error{ErrorCategory::invalid_argument,"tensor_parallel must be off, head or dense"};
-            if(!opts.count("numa_split") || opts.at("numa_split")=="off")
+            const auto numa=opts.count("numa_split")?opts.at("numa_split"):"auto";
+            if(numa=="off")
                 return Error{ErrorCategory::invalid_argument,"tensor_parallel requires strict numa_split"};
-            auto split=exec::parse_numa_split(opts.at("numa_split"),40);
-            if(!split) return split.error();
+            if(numa!="auto") {
+                auto split=exec::parse_numa_split(numa,40);
+                if(!split) return split.error();
+            }
             if(!assets.at("base").tensors.count("output.weight")) return Error{ErrorCategory::incompatible,"Missing output.weight"};
         }
         const auto mode=opts.count("experts")?opts.at("experts"):"resident";
@@ -500,7 +503,7 @@ public:
         if(routing=="learned" && !assets.count("prerouter"))
             return Error{ErrorCategory::incompatible,"routing=learned requires catalog role prerouter (prerouter.gguf)"};
         WeightDescription result;
-        result.configuration={{"routing",{"actual","history","learned"},"actual"},{"experts",{"resident","slots"},"resident"},{"numa_split",{},"off"},
+        result.configuration={{"routing",{"actual","history","learned"},"actual"},{"experts",{"resident","slots"},"resident"},{"numa_split",{},"auto"},
                               {"tensor_parallel",{"off","head","dense"},"off"}};
         if(routing=="learned") {
             auto limit=parse_count(opts.count("prefetch_k")?opts.at("prefetch_k"):"2");

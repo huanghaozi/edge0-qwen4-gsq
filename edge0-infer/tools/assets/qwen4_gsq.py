@@ -80,6 +80,7 @@ def main():
         p.error('destination must be new')
     template, active = validate(Reader(a.base), Reader(a.ple))
     print('Active trunk expert bytes/token:', active, flush=True)
+    # Same filesystem for atomic rename and hard links. Never spill model data to /tmp.
     with TemporaryDirectory(dir=a.destination.parent) as tmp:
         root = Path(tmp) / 'assets'
         root.mkdir()
@@ -95,8 +96,10 @@ def main():
             os.link(a.prerouter.resolve(strict=True), root / roles['prerouter'])
         write_catalog(root, roles)
         if a.prerouter:
-            from check_assets import catalog
-            validate_heads(a.prerouter, catalog(root)['base']['sha256'])
+            import csv
+            with (root/'assets.tsv').open(encoding='utf8') as f:
+                base_hash=next(r['sha256'] for r in csv.DictReader(f,delimiter='\t') if r['role']=='base')
+            validate_heads(root/roles['prerouter'],base_hash)
         root.rename(a.destination)
 
 

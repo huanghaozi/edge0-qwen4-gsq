@@ -12,7 +12,6 @@ import math
 import struct
 from typing import BinaryIO
 
-import numpy as np
 
 SCALARS = {0: 'B', 1: 'b', 2: 'H', 3: 'h', 4: 'I', 5: 'i',
            6: 'f', 7: '?', 10: 'Q', 11: 'q', 12: 'd'}
@@ -201,12 +200,13 @@ def write(path: str | Path, metadata: dict[str, Value],
             f.write(data)
 
 
-def pack_q4_1(values: np.ndarray) -> bytes:
+def pack_q4_1(values: 'np.ndarray') -> bytes:
     """Quantize consecutive blocks of 32; low nibbles precede high nibbles.
 
     Block layout: F16 scale, F16 minimum, 16 packed bytes.
     https://github.com/ggml-org/llama.cpp/blob/7ab4ee7baad2d920464cbacfad4f4b07cf111fd2/ggml/src/ggml-quants.c
     """
+    import numpy as np
     x = np.asarray(values, dtype=np.float32)
     if x.size % 32 or not np.isfinite(x).all():
         raise ValueError('Q4_1 needs finite, complete blocks')

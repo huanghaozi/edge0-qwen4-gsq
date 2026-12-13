@@ -1,4 +1,5 @@
 #include "exec/numa.h"
+#include <cstdio>
 #include <limits>
 #include <string_view>
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -26,13 +27,33 @@ template<typename T> bool number(std::string_view s, T& value) {
     return true;
 }
 }
+#if defined(__linux__) && !defined(__ANDROID__)
+static bool single_cpu(const Stages& stages) {
+    return stages.prefill && !stages.mixed() && stages.prefill->facility && *stages.prefill->facility &&
+        ggml_backend_get_default_buffer_type(stages.prefill->handle())==ggml_backend_cpu_buffer_type() &&
+        std::string_view(ggml_backend_dev_name(stages.prefill->facility->device()))=="CPU";
+}
+#endif
+std::string automatic_numa_split(std::size_t layers, const Stages& stages) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (layers<2 || !single_cpu(stages)) return "off";
+    using platform::NumaTopology;
+    const auto nodes=NumaTopology::discover().select(
+        NumaTopology::read_list("/sys/devices/system/node/has_memory"),NumaTopology::cpulist);
+    if (nodes.size()==2)
+        return std::to_string(nodes[0])+":"+std::to_string(nodes[1])+":"+std::to_string(layers/2);
+#else
+    (void)layers; (void)stages;
+#endif
+    return "off";
+}
 Result<NumaLayout> parse_numa_split(const std::string& text, std::size_t layers) {
     std::string_view s(text);
     auto a = s.find(':'), b = a == s.npos ? s.npos : s.find(':', a + 1);
     NumaLayout layout{};
     if (b == s.npos || !number(s.substr(0,a), layout.first) || !number(s.substr(a+1,b-a-1), layout.second) ||
         !number(s.substr(b+1), layout.split) || layout.first == layout.second || layout.split == 0 || layout.split >= layers)
-        return Error{ErrorCategory::invalid_argument,"numa_split expects FIRST_NODE:SECOND_NODE:SPLIT with distinct nodes and 0 < SPLIT < layer count"};
+        return Error{ErrorCategory::invalid_argument,"numa_split expects auto, off or FIRST_NODE:SECOND_NODE:SPLIT with distinct nodes and 0 < SPLIT < layer count"};
     return layout;
 }
 NumaAllocation::NumaAllocation(const std::shared_ptr<NumaSplit>& split, std::size_t layer) : previous_(std::move(active)) {
@@ -164,9 +185,7 @@ Result<std::shared_ptr<NumaSplit>> NumaSplit::create(const std::string& text,std
     if (text == "off") return std::shared_ptr<NumaSplit>{};
     auto parsed=parse_numa_split(text,layers); if (!parsed) return parsed.error();
 #if defined(__linux__) && !defined(__ANDROID__)
-    if (!stages.prefill || stages.mixed() || !stages.prefill->facility || !*stages.prefill->facility ||
-        ggml_backend_get_default_buffer_type(stages.prefill->handle()) != ggml_backend_cpu_buffer_type() ||
-        std::string(ggml_backend_dev_name(stages.prefill->facility->device())) != "CPU")
+    if (!single_cpu(stages))
         return unsupported("requires the same CPU backend for both stages");
     auto reg=ggml_backend_dev_backend_reg(stages.prefill->facility->device());
     auto features=reinterpret_cast<ggml_backend_get_features_t>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_get_features"));
@@ -180,6 +199,8 @@ Result<std::shared_ptr<NumaSplit>> NumaSplit::create(const std::string& text,std
             if (auto e=lane->impl_->start(stages.prefill,i ? parsed.value().second : parsed.value().first)) return *e;
         }
     } catch (const std::system_error& e) { return unsupported(e.what()); }
+    std::fprintf(stderr,"NUMA: selected nodes %d,%d (split layer %zu, strict)\n",
+                 parsed.value().first,parsed.value().second,parsed.value().split);
     return result;
 #else
     (void)stages; return unsupported("requires Linux");

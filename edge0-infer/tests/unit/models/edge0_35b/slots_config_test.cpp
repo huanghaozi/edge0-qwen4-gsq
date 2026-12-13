@@ -13,7 +13,7 @@ int main(int argc,char** argv) {
         const auto& qwen=models::edge0_35b::qwen4_adapter();
         auto assets=fixture::metadata(2,16,2);
         for(const model::ModelOptions& options:std::vector<model::ModelOptions>{
-            {{"tensor_parallel","bad"}},{{"tensor_parallel","head"}},{{"tensor_parallel","dense"},{"numa_split","off"}},
+            {{"tensor_parallel","bad"}},{{"tensor_parallel","dense"},{"numa_split","off"}},
             {{"tensor_parallel","head"},{"numa_split","0:0:20"}},{{"tensor_parallel","dense"},{"numa_split","0:1:40"}},
             {{"slot_policy","scan"}},{{"experts","slots"},{"slot_policy","bad"}},
             {{"experts","slots"},{"recent_bias","1"}},
@@ -29,6 +29,9 @@ int main(int argc,char** argv) {
         model::ModelOptions opts{{"experts","slots"},{"routing","learned"}};
         auto defaults=take(qwen.describe_weight_storage(assets,opts));
         CHECK(defaults.pools.size()==40);
+        CHECK(std::any_of(defaults.configuration.begin(),defaults.configuration.end(),[](const auto& item) {
+            return item.name=="numa_split" && item.default_value=="auto";
+        }));
         for(const auto& pool:defaults.pools) CHECK(!pool.scan_resistant);
         opts["slot_policy"]="scan"; opts["recent_bias"]="100";
         auto scan=take(qwen.describe_weight_storage(assets,opts));
@@ -37,6 +40,8 @@ int main(int argc,char** argv) {
         for(const std::string name:{"output.weight","blk.0.attn_qkv_gate.weight","blk.39.attn_k.weight",
                                     "blk.39.hc_ffn_down_inject.weight","output_hc_up.weight","blk.40.attn_q.weight"})
             assets["base"].tensors[name]={name,"base","dummy","q8_0",{64,6,1,1},{34,68,408,408},128,408,32};
+        CHECK(qwen.describe_weight_storage(assets,{{"tensor_parallel","head"}}));
+        CHECK(qwen.describe_weight_storage(assets,{{"tensor_parallel","dense"},{"numa_split","auto"}}));
         for(const std::string mode:{"resident","slots"}) for(const std::string tp:{"off","head","dense"}) {
             auto desc=take(qwen.describe_weight_storage(assets,{{"experts",mode},{"tensor_parallel",tp},{"numa_split","1:0:20"}}));
             CHECK(desc.pools.size()==(mode=="slots"?40u:0u));

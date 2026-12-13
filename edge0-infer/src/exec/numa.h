@@ -8,6 +8,7 @@ struct NumaLayout {
     int node(std::size_t layer) const { return layer < split ? first : second; }
 };
 Result<NumaLayout> parse_numa_split(const std::string&, std::size_t layers);
+std::string automatic_numa_split(std::size_t layers, const Stages&);
 
 // Contiguous [K,M0], [K,M1] and F32 [K,N] -> F32 [M0+M1,N].
 // Returns nullptr on unsupported inputs or worker setup failure. Keep split alive through compute.

@@ -1,9 +1,12 @@
 #pragma once
 #if defined(__linux__) && !defined(__ANDROID__)
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <sched.h>
 #include <sys/mman.h>
@@ -11,6 +14,79 @@
 #include <unistd.h>
 
 namespace edge0::platform {
+// Linux sysfs and procfs use ascending comma-separated IDs and inclusive ranges.
+inline std::vector<int> numa_ids(std::string_view list) {
+    std::vector<int> ids;
+    auto number=[&]() {
+        int value=0;
+        if (list.empty() || list.front()<'0' || list.front()>'9') return -1;
+        do {
+            value=value*10+(list.front()-'0');
+            if (value>=65536) return -1;
+            list.remove_prefix(1);
+        } while (!list.empty() && list.front()>='0' && list.front()<='9');
+        return value;
+    };
+    for (;;) {
+        const int first=number();
+        if (first<0 || (!ids.empty() && first<=ids.back())) return {};
+        int last=first;
+        if (!list.empty() && list.front()=='-') {
+            list.remove_prefix(1);
+            last=number();
+            if (last<first) return {};
+        }
+        for (int id=first;id<=last;++id) ids.push_back(id);
+        if (list.empty()) return ids;
+        if (list.front()!=',') return {};
+        list.remove_prefix(1);
+    }
+}
+
+struct NumaTopology {
+    cpu_set_t allowed{};
+    std::vector<int> memory;
+    static std::string read_list(const std::string& path) {
+        std::ifstream file(path);
+        std::string list;
+        file >> list;
+        return list;
+    }
+    static NumaTopology discover() {
+        NumaTopology topology;
+        if (sched_getaffinity(0,sizeof(topology.allowed),&topology.allowed)!=0) return {};
+        std::ifstream status("/proc/thread-self/status");
+        std::string field;
+        while (status >> field) {
+            if (field=="Mems_allowed_list:") {
+                if (status >> field) topology.memory=numa_ids(field);
+                break;
+            }
+            status.ignore(std::numeric_limits<std::streamsize>::max(),'\n');
+        }
+        return topology;
+    }
+    static std::string cpulist(int id) {
+        return read_list("/sys/devices/system/node/node"+std::to_string(id)+"/cpulist");
+    }
+    cpu_set_t cpus(int id, const std::string& list) const {
+        cpu_set_t result{};
+        if (std::binary_search(memory.begin(),memory.end(),id))
+            for (int cpu:numa_ids(list))
+                if (cpu<CPU_SETSIZE && CPU_ISSET(cpu,&allowed)) CPU_SET(cpu,&result);
+        return result;
+    }
+    template<class ReadCpus> std::vector<int> select(const std::string& has_memory, ReadCpus read_cpus) const {
+        std::vector<int> nodes;
+        for (int id:numa_ids(has_memory)) {
+            auto mask=cpus(id,read_cpus(id));
+            if (CPU_COUNT(&mask)) nodes.push_back(id);
+            if (nodes.size()==2) break;
+        }
+        return nodes;
+    }
+};
+
 // Linux UAPI MPOL_BIND | MPOL_F_STATIC_NODES. Some libc sysroots ship the
 // syscall interface but not linux/mempolicy.h. No libnuma dependency.
 class NumaNode {
@@ -25,14 +101,8 @@ class NumaNode {
 public:
     std::string discover(int id) {
         id_ = id;
-        std::string dir = "/sys/devices/system/node/node" + std::to_string(id);
-        if (access(dir.c_str(), F_OK) != 0) return error("node topology",errno);
-        cpu_set_t allowed{};
-        if (sched_getaffinity(0,sizeof(allowed),&allowed) != 0) return error("sched_getaffinity",errno);
-        CPU_ZERO(&cpus_);
-        for (int cpu=0; cpu<CPU_SETSIZE; ++cpu)
-            if (CPU_ISSET(cpu,&allowed) && access((dir+"/cpu"+std::to_string(cpu)).c_str(),F_OK)==0) CPU_SET(cpu,&cpus_);
-        if (!CPU_COUNT(&cpus_)) return "no allowed CPUs on node " + std::to_string(id);
+        cpus_=NumaTopology::discover().cpus(id,NumaTopology::cpulist(id));
+        if (!CPU_COUNT(&cpus_)) return "no allowed CPUs or memory on node " + std::to_string(id);
         mask_.assign(static_cast<std::size_t>(id)/bits+1,0); mask_.back() = 1UL << (id%bits);
         return {};
     }
@@ -66,7 +136,8 @@ public:
                 *static_cast<volatile unsigned char*>(p)=0;
                 pages[count++]=p; offset+=page;
             }
-            if (syscall(SYS_move_pages,0,count,pages,nullptr,locations,0) < 0) return fail("move_pages(query)",errno);
+            const auto rc=syscall(SYS_move_pages,0,count,pages,nullptr,locations,0);
+            if (rc!=0) return fail("move_pages(query)",rc<0 ? errno : EIO);
             for (std::size_t i=0;i<count;++i) if (locations[i]!=id_)
                 return fail("wrong physical page location",locations[i]<0 ? -locations[i] : EXDEV);
         }

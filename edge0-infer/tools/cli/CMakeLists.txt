@@ -2,6 +2,13 @@
 add_executable(edge0-infer main.cpp)
 target_link_libraries(edge0-infer PRIVATE edge0::edge0)
 moe_warnings(edge0-infer)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND GGML_CPU AND NOT GGML_BACKEND_DL)
+    find_package(Threads REQUIRED)
+    add_executable(edge0-matrix-bench ../matrix_bench.cpp)
+    target_include_directories(edge0-matrix-bench PRIVATE "${PROJECT_SOURCE_DIR}/src")
+    target_link_libraries(edge0-matrix-bench PRIVATE ggml Threads::Threads)
+    moe_warnings(edge0-matrix-bench)
+endif()
 if(WIN32)
     target_compile_definitions(edge0-infer PRIVATE _WIN32_WINNT=0x0A00)
     # Embed the UTF-8 active-code-page manifest (see edge0-infer.manifest).

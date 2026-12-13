@@ -18,7 +18,7 @@ def main():
     for name in ('binary', 'model', 'out'):
         p.add_argument(name, type=Path)
     p.add_argument('--threads', type=int, default=14)
-    p.add_argument('--split', default='off')
+    p.add_argument('--split', default='auto')
     p.add_argument('--tp', choices=['off','head','dense','compare'], default='off',
                    help='Compare a pinned first-node baseline, layer split and row-sharded projections')
     p.add_argument('--mtp', action='store_true')
@@ -37,6 +37,8 @@ def main():
     p.add_argument('--runs', type=int, default=1)
     p.add_argument('--timeout', type=int, default=600)
     a = p.parse_args()
+    if a.mapped and a.split=='auto':
+        a.split='off'
     if a.tp!='off' and (a.split=='off' or sys.platform!='linux'):
         p.error('tensor parallelism requires Linux and --split FIRST:SECOND:LAYER')
     if a.batch and (a.slots or a.qsa):
@@ -68,7 +70,7 @@ def main():
         with prompt.open('xb') as f:
             f.write(data * 4)
     warmup, count = (0, 7) if a.smoke or a.qsa else (10, 100)
-    modes = [('actual', 'off', False, 'off')]
+    modes = [('actual', 'off', False, 'off')] if a.tp!='off' or a.split=='off' else []
     variants = ['off','head','dense'] if a.tp=='compare' else list(dict.fromkeys(['off',a.tp]))
     for tp in variants:
         if a.split != 'off':
@@ -103,8 +105,7 @@ def main():
         if tp!='off':
             cmd += ['--model-option','tensor_parallel='+tp]
         if a.tp!='off' and split=='off':
-            first = str(int(a.split.split(':')[0]))
-            cmd = ['numactl','--cpunodebind='+first,'--membind='+first] + cmd
+            cmd = [sys.executable,str(ROOT/'tools'/'gsq_single_node.py'),a.split]+cmd
         if sys.platform == 'linux' and Path('/usr/bin/time').exists():
             cmd = ['/usr/bin/time', '-v', '-o', str(a.out / (key + '.time'))] + cmd
         if a.qsa:

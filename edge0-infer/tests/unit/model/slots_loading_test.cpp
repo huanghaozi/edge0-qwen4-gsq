@@ -6,7 +6,7 @@
 using namespace edge0;
 using test::take;
 struct Fake final:model::Adapter {
-    bool slots=true, split_weights=false;
+    bool slots=true, split_weights=false, automatic=false;
     Fake():Adapter({"base"}){}
     std::string id()const override{return "fake";}
     model::TextDescription describe_text()const override { model::Sha256 hash;hash.update("template");return {hash.finish(),"gpt2","qwen35",false,false}; }
@@ -19,7 +19,7 @@ struct Fake final:model::Adapter {
         const auto& tensor=assets.at("base").tensors.at("a");
         weights::Source source{tensor.path,tensor.offset,16,{GGML_TYPE_F32,{4}}};
         model::WeightDescription d;d.resident.push_back({"a","base","a",source});
-        d.configuration={{"numa_split",{},"off"}};
+        d.configuration={{"numa_split",{},automatic?"auto":"off"},{"tensor_parallel",{},"off"}};
         if(split_weights) {
             d.resident.push_back({"b","base","blk.1.weight",source});
             using Placement=model::ResidentWeight::Placement;
@@ -88,6 +88,31 @@ int main(int argc,char** argv) {
         }
         CHECK(budget.current()==0 && !exec::NumaAllocation::current());
         fake.split_weights=false;reads=0;
+    }
+    {
+        fake.automatic=true;
+        exec::Budget budget(1024*1024);
+        auto automatic=request;
+        const auto detected=exec::automatic_numa_split(2,{backend,backend});
+        std::cout << "Detected NUMA split: " << detected << '\n';
+        if (detected=="off") {
+            for (const auto& tp:{"head","dense"}) {
+                automatic.options["tensor_parallel"]=tp;
+                auto rejected=model::load(automatic,{&fake},budget,{{"CPU",backend}});
+                CHECK(!rejected && rejected.error().category==ErrorCategory::unsupported);
+                CHECK(reads==0 && budget.current()==0);
+                automatic.options["numa_split"]="auto";
+            }
+            for (auto options:{model::ModelOptions{},model::ModelOptions{{"numa_split","auto"}}}) {
+                automatic.options=options;
+                auto loaded=take(model::load(automatic,{&fake},budget,{{"CPU",backend}}));
+                CHECK(!loaded->numa && loaded->options.at("numa_split")=="off");
+            }
+        }
+        automatic.options={{"numa_split","off"}};
+        auto loaded=take(model::load(automatic,{&fake},budget,{{"CPU",backend}}));
+        CHECK(!loaded->numa && loaded->options.at("numa_split")=="off");
+        fake.automatic=false;reads=0;
     }
     for(bool slots:{false,true}) {
         fake.slots=slots;exec::Budget budget(1024*1024);std::size_t required=0;

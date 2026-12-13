@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+source "$here/gsq_env.sh"
+root=$(dirname "$here")
+bin=${EDGE0_BIN_DIR:-$root/bin}
+case ${1:-} in
+    assemble) shift; exec python3 "$here/assets/qwen4_gsq.py" "$@" ;;
+    verify) shift; exec python3 "$here/assets/check_assets.py" check "$@" ;;
+    matrix) shift; exec "$bin/edge0-matrix-bench" "$@" ;;
+    benchmark)
+        shift; model=${1:?missing asset directory}; shift
+        out=$(mktemp -d "$TMPDIR/edge0-bench.XXXXXXXX")
+        echo "Results: $out"
+        exec python3 "$here/qwen4_bench.py" "$bin/edge0-infer" "$model" "$out" --split "${SPLIT:-auto}" --threads "${THREADS:-16}" "$@" ;;
+    *) exec "$bin/edge0-infer" "$@" ;;
+esac

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/tools/gsq_env.sh"
 model=$(realpath "${1:?usage: bash tools/qwen4_n2.sh /storage/tmp/assets}")
 shift
-[[ $(uname -m) == aarch64 && -d /storage/tmp && -w /storage/tmp ]] || exit 2
+[[ $(uname -m) == aarch64 ]] || exit 2
 for flag in sve2 asimddp i8mm bf16; do
     grep -qw "$flag" /proc/cpuinfo || { echo "missing CPU feature: $flag" >&2; exit 2; }
 done
-export TMPDIR=/storage/tmp PYTHONDONTWRITEBYTECODE=1
-out=$(mktemp -d /storage/tmp/edge0-gsq.XXXXXXXX)
+out=$(mktemp -d "$TMPDIR/edge0-gsq.XXXXXXXX")
 echo "Results: $out"
-numactl -H | tee "$out/topology.txt"
+grep -E '^(Cpus|Mems)_allowed_list:' /proc/self/status | tee "$out/topology.txt"
 # Keep the vendored source hash intact. Patch only an isolated build copy.
 mkdir "$out/src"
 cp -R "$root"/{cmake,src,tools,third_party,include,tests,examples,CMakeLists.txt} "$out/src/"
@@ -44,8 +44,8 @@ cmake -S "$root" -B "$out/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=
     -DMOE_BUILD_TESTS=OFF -DMOE_BUILD_EXAMPLES=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
     -DGGML_CCACHE=OFF -DGGML_CPU_ARM_ARCH=armv9-a+dotprod+i8mm+bf16 -DCMAKE_CXX_FLAGS="$cflags" \
     -DCMAKE_C_FLAGS="$cflags"
-cmake --build "$out/build" -j "${JOBS:-8}" --target edge0-infer
+cmake --build "$out/build" -j "${JOBS:-8}" --target edge0-infer edge0-matrix-bench
 bin=$out/build/bin/edge0-infer
 "$bin" info --verbose --probe > "$out/info.txt"
 unset EDGE0_MAP_EXPERTS EDGE0_MTP
-python3 "$root/tools/qwen4_bench.py" "$bin" "$model" "$out" --split "${SPLIT:-0:1:20}" --threads "${THREADS:-16}" "$@"
+python3 "$root/tools/qwen4_bench.py" "$bin" "$model" "$out" --split "${SPLIT:-auto}" --threads "${THREADS:-16}" "$@"

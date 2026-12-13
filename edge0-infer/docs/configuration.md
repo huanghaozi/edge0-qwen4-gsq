@@ -118,14 +118,13 @@ required. No model or training data is included. Use a fresh destination on
 the same filesystem as the source files; assets are hard-linked, not copied.
 
 ```bash
-python3 -m pip install numpy
 python3 tools/assets/qwen4_gsq.py /models/main.gguf /models/ple.gguf /models/gsq
 cmake -S . -B build/cpu -DCMAKE_BUILD_TYPE=Release -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF
 cmake --build build/cpu --target edge0-infer -j 4
-python3 tools/qwen4_bench.py build/cpu/bin/edge0-infer /models/gsq /tmp/gsq-test --smoke --mapped --threads 8
+python3 tools/qwen4_bench.py build/cpu/bin/edge0-infer /models/gsq /storage/tmp/gsq-test --smoke --mapped --threads 8
 ```
 
-For Linux dual Neoverse N2 hosts with `numactl`, `patch` or Git, GCC, CMake,
+For Linux dual Neoverse N2 hosts with `patch` or Git, GCC, CMake,
 Python 3 and writable `/storage/tmp`, compare baseline and optional kernels:
 
 ```bash
@@ -134,8 +133,8 @@ GSQ_PAIR=3 GSQ_PAIR_STATS=1 bash tools/qwen4_n2.sh /models/gsq --length-627 --ba
 bash tools/qwen4_n2.sh /models/gsq --length-627 --slots 32 --scan --budget 6000000000
 ```
 
-`SPLIT=0:1:20` places layers on two nodes. `THREADS` controls CPU workers.
-Add `--tp compare --runs 3` to compare a first-node-only `numactl` run, layer
+`SPLIT=auto` detects allowed CPU and memory nodes without numactl. Override with `SPLIT=0:1:20` or `SPLIT=off`. `THREADS` controls CPU workers.
+Add `--tp compare --runs 3` to compare a first-node-only bound run, layer
 placement alone, vocabulary row splitting (`tensor_parallel=head`), and
 selected dense row splits (`tensor_parallel=dense`). The latter includes
 the vocabulary, attention, DeltaNet output and HC projections, not expert

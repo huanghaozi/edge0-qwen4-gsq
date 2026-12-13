@@ -1,0 +1,66 @@
+# Edge0 Qwen4 GSQ-RCO | 离线 CPU 推理
+
+独立社区移植，基于 [Edge0](https://github.com/Edge0-AI/edge0)。目标为 Linux 双 NUMA ARMv9 服务器。支持真实 PLE、按需专家槽、可选预测头、MTP 核验及按行切分的词表和稠密投影。**实验版，无实机双 N2 速度保证**。不是上游官方发行版。
+
+[编译好的 Linux 发行包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases) · [可选预测头](https://huggingface.co/huanghaozi/edge0-qwen4-gsq-prerouter) · [上游主模型](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [配置参考](edge0-infer/docs/configuration.md)
+
+## 1. 在联网电脑下载
+
+下载对应的 `edge0-gsq-linux-*.tar.gz` 和 `SHA256SUMS`。双 N2 选 `neoverse-n2`（ARMv9、SVE2、I8MM、BF16、DOTPROD），其他兼容 ARM64 选 `aarch64`（ARMv8.2、FP16、DOTPROD），x86-64 选 `x86_64`（v3）。Linux glibc 2.35+，Bash，Python 3.10+ 标准库；不需要联网安装 NumPy、PyTorch、numactl 或 Hugging Face CLI。源码压缩包不包含二进制。
+
+模型文件放在同一块支持大文件和硬链接的磁盘，预留至少 40 GB 可用空间。前两个文件必需，第三个仅供 learned 路由使用。下方链接固定到已核对的版本，下载后按右列命名。
+
+| 文件 | 字节 | 本地名 |
+|---|---:|---|
+| [GSQ-RCO IQ2_S 主分片](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/57c1c9fe6aeb68330d48cbe970f17e514896ba88/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf?download=true) | 13386391840 | `base.gguf` |
+| [ngram Q8_0 PLE 第二分片](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/57c1c9fe6aeb68330d48cbe970f17e514896ba88/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf?download=true) | 21760487616 | `ple.gguf` |
+| [独立训练的 V2 预测头](https://huggingface.co/huanghaozi/edge0-qwen4-gsq-prerouter/resolve/7791894820b635bcb170481c700ab0a8f14951a7/qwen4-gsq-domain-v2.gguf?download=true) | 138419520 | `prerouter.gguf` |
+
+也可在联网电脑解压发行包后运行 `python3 tools/fetch_gsq.py incoming --prerouter`（Windows 用 `python`）。使用 curl 断点续传并验证 SHA-256。仅此下载步骤联网。不要把其他系列主分片、占位 PLE、未验证的 BF16 表或预测头当成完整语言模型。请遵守各模型的许可条款。
+
+## 2. 人工传入无网服务器
+
+将压缩包和 `SHA256SUMS` 传到 `/storage/edge0/`，把 `incoming` 内的 GGUF 传到 `/storage/models/incoming/`。若本机已有完整 `assets.tsv` 模型目录，直接传整个目录到 `/storage/models/gsq/`，跳过 assemble。不要把原始文件和组装目录一起传两遍。
+
+```bash
+mkdir -p /storage/tmp /storage/edge0 /storage/models/incoming
+cd /storage/edge0
+sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf edge0-gsq-linux-neoverse-n2.tar.gz
+cd edge0-gsq-linux-neoverse-n2
+bash tools/gsq.sh info --verbose --probe
+python3 -B tools/fetch_gsq.py /storage/models/incoming --verify-only --prerouter
+bash tools/gsq.sh assemble /storage/models/incoming/base.gguf /storage/models/incoming/ple.gguf /storage/models/gsq --prerouter /storage/models/incoming/prerouter.gguf
+bash tools/gsq.sh verify /storage/models/gsq
+```
+
+不用预测头时去掉检查命令的 `--prerouter` 以及组装命令末尾的 `--prerouter 路径`。组装目录必须不存在，使用同盘硬链接，不会再复制几十 GB。资产目录含 `assets.tsv`、`model.json`、`chat_template.jinja`、`provenance.json`、`base.gguf`、`ple.gguf` 和可选的 `prerouter.gguf`。不要修改硬链接中的权重，也不要往资产目录写日志。
+
+## 3. 不使用 numactl 的推理与验收
+
+```bash
+model=/storage/models/gsq
+bash tools/gsq.sh benchmark "$model" --smoke --slots 32 --budget 6000000000
+bash tools/gsq.sh benchmark "$model" --length-627 --tp compare --runs 3
+bash tools/gsq.sh benchmark "$model" --length-627 --slots 32 --scan --learned --recent-bias 100 --budget 6000000000
+bash tools/gsq.sh benchmark "$model" --length-627 --batch audit
+```
+
+默认读取允许使用的 CPU 与内存节点，双节点按层放置，节点编号不必为 0、1。在 `.stderr` 检查实际选择。若容器限制 `mbind`、`set_mempolicy` 或 `move_pages`，严格放置会报错；不要把回退成单节点当作双路结果。`SPLIT=off` 显式关闭，`SPLIT=0:1:20` 手工指定。`THREADS=16` 是每个张量并行组的上限，不是全机总数。`--tp compare` 依次测试单节点、分层、词表切分、稠密切分，单节点须有足够内存。使用原生 CLI 可传 `--model-option tensor_parallel=head` 或 `dense`。MTP 的 `audit` 重放只看正确性，检查 `mtp_drift` 为零后再单独用 `--batch commit` 测速度，批量模式仅支持驻留专家。`--length-627` 是缩短的报告，不是原始 639-token 输入。
+
+`tools/gsq.sh` 和 `tools/qwen4_n2.sh` 设置 `TMPDIR/TMP/TEMP`，默认 `/storage/tmp`，不可写则停止，不退回系统 `/tmp`。可显式设 `EDGE0_TMPDIR=/other/large-disk`。构建、测试临时文件及每轮 `summary.json` 和原始日志在独立子目录。模型组装的临时目录在目标目录旁，确保原子重命名。日志含 token ID，请勿公开私有输入。
+
+## 4. 逐矩阵测量
+
+```bash
+base=/storage/models/gsq/base.gguf
+bash tools/gsq.sh matrix --model "$base" --list
+bash tools/gsq.sh matrix --model "$base" --tensor output.weight --tensor blk.0.attn_qkv_gate.weight --threads 16 --warmup 3 --iters 20 > /storage/tmp/matrix.csv
+bash tools/gsq.sh matrix --model "$base" --all-dense --threads 16 --iters 20 > /storage/tmp/dense.csv
+```
+
+先验证数值，再看每行耗时和加速比。`speedup > 1` 表示双节点更快。热缓存下的逻辑权重 GB/s **不是**内存控制器实测带宽；小矩阵可能受同步延时限制。用 `--tp compare` 确认整模型收益。N2 包还提供 `bin/dot-check 500`，与原版 ARM 点积逐项对照。
+
+## 5. 从源码复现
+
+在 `edge0-infer` 下，`bash tools/qwen4_n2.sh /storage/models/gsq --smoke` 使用本地 GCC、CMake 3.21+、patch 或 Git 和内置 GGML，不下载依赖。`GSQ_PAIR=3` 开启双位置内核，`GSQ_PAIR_STATS=1` 记录逻辑复用量。`tools/release_linux.sh` 需要 Ninja 和完整源码仓库。`tests/` 含 GGML 行并行、槽池、加载、MTP 等 CTest；`tools/validation/` 含 llama.cpp 对照、教师激活和领域生成验证（部分需 NumPy、外部模型或轨迹）。测试基准不等同于生产质量验收。

@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/tools/gsq_env.sh"
+dest=$(realpath "${1:?output directory required}")
+work=$(mktemp -d "$TMPDIR/edge0-release.XXXXXXXX")
+echo "Build directory: $work"
+arch=$(uname -m)
+args=(-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_CCACHE=OFF
+      -DMOE_BUILD_EXAMPLES=OFF -DMOE_BUILD_TESTS=ON '-DCMAKE_EXE_LINKER_FLAGS=-static-libgcc -static-libstdc++')
+case $arch in
+    aarch64) args+=(-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16) ;;
+    x86_64) args+=(-DCMAKE_C_FLAGS=-march=x86-64-v3 -DCMAKE_CXX_FLAGS=-march=x86-64-v3 -DGGML_AVX512=OFF) ;;
+    *) exit 2 ;;
+esac
+build() {
+    local src=$1 dir=$2
+    shift 2
+    cmake -S "$src" -B "$dir" -G Ninja "${args[@]}" "$@"
+    cmake --build "$dir" -j "${JOBS:-3}" --target edge0-infer edge0-matrix-bench moe_test_exec_rows moe_test_qwen4_mtp moe_test_edge0_35b_slots_config moe_test_model_slots_loading
+}
+package() {
+    local dir=$1 name=edge0-gsq-linux-$2
+    local pkg="$work/$name"
+    mkdir -p "$pkg"/{bin,tools/assets,tests/fixtures/bench,licenses}
+    cp "$dir/bin/"{edge0-infer,edge0-matrix-bench} "$pkg/bin/"
+    if [[ -f $dir/dot-check ]]; then cp "$dir/dot-check" "$pkg/bin/"; fi
+    cp "$root/tools/"{gsq.sh,gsq_env.sh,gsq_single_node.py,qwen4_bench.py,fetch_gsq.py} "$pkg/tools/"
+    cp "$root/tools/assets/"{qwen4_gsq,asset_common,check_assets,format_gguf}.py "$pkg/tools/assets/"
+    cp -R "$root/tools/validation" "$pkg/tools/"
+    cp "$root/tests/fixtures/bench/library-report-prompt-head.txt" "$pkg/tests/fixtures/bench/"
+    cp "$root/../"{README.md,LICENSE,NOTICE} "$pkg/"
+    cp "$root/third_party/GGML_LICENSE" "$root/src/app/text/LICENSE.llama.cpp" "$root/third_party/nlohmann-json/LICENSE.MIT" "$pkg/licenses/"
+    cp "$root/third_party/cpp-httplib/LICENSE" "$pkg/licenses/httplib-LICENSE"
+    chmod 755 "$pkg/tools/gsq.sh" "$pkg/bin/"*
+    for f in "$pkg/bin/"*; do
+        strip "$f"
+        readelf -d "$f" | grep NEEDED
+    done
+    git -C "$root" rev-parse HEAD > "$pkg/COMMIT"
+    tar -czf "$dest/$name.tar.gz" -C "$work" "$name"
+}
+build "$root" "$work/base"
+ctest --test-dir "$work/base" -R '^(moe_test_exec_rows|moe_test_qwen4_mtp|moe_test_edge0_35b_slots_config|moe_test_model_slots_loading)$' --no-tests=error --output-on-failure
+"$work/base/bin/edge0-infer" info --verbose --probe
+python3 -S "$root/tools/assets/qwen4_gsq.py" --help
+package "$work/base" "$arch"
+if [[ $arch == aarch64 ]]; then
+    mkdir "$work/src"
+    cp -R "$root"/{cmake,src,tools,third_party,include,tests,examples,CMakeLists.txt} "$work/src/"
+    for name in gsq-n2 gsq-pair; do patch --batch -d "$work/src" -p1 < "$root/tools/$name.patch"; done
+    ggml="$work/src/third_party/ggml"
+    cp "$root/tools/"{gsq-sve,gsq-pair}.h "$ggml/src/ggml-cpu/arch/arm/"
+    flags='-mcpu=neoverse-n2 -DGGML_GSQ_PAIR=3'
+    build "$work/src" "$work/n2" -DGGML_CPU_ARM_ARCH=armv9-a+dotprod+i8mm+bf16 "-DCMAKE_C_FLAGS=$flags" "-DCMAKE_CXX_FLAGS=$flags"
+    "${CC:-cc}" -O3 -mcpu=neoverse-n2 -ffunction-sections -fdata-sections -Wl,--gc-sections -I"$ggml/include" -I"$ggml/src" -I"$ggml/src/ggml-cpu" "$root/tools/gsq_kernel_check.c" -lm -o "$work/n2/dot-check"
+    if grep -qw sve2 /proc/cpuinfo && grep -qw i8mm /proc/cpuinfo && grep -qw bf16 /proc/cpuinfo; then
+        "$work/n2/dot-check"
+        "$work/n2/bin/moe_test_exec_rows"
+    fi
+    package "$work/n2" neoverse-n2
+fi

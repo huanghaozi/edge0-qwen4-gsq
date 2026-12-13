@@ -1,4 +1,5 @@
 #include "platform/backend.h"
+#include "platform/numa.h"
 #include "tests/support/check.h"
 #include <type_traits>
 #include <utility>
@@ -26,6 +27,31 @@ int main() {
     CHECK(edge0::platform::probe("CPU").first);
     CHECK(!edge0::platform::probe("nonexistent-device").first);
     using namespace edge0::platform;
+#if defined(__linux__) && !defined(__ANDROID__)
+    NumaTopology topology;
+    topology.memory=numa_ids("0,2-4,7,9");
+    CPU_SET(4,&topology.allowed);
+    CPU_SET(11,&topology.allowed);
+    CPU_SET(21,&topology.allowed);
+    CPU_SET(31,&topology.allowed);
+    auto cpus=[](int node) {
+        switch (node) {
+            case 0: return "0-2"; // No allowed CPU.
+            case 1: return "4";   // Outside Mems_allowed_list.
+            case 2: return "";    // Memory only.
+            case 3: return "8-10,11";
+            case 4: return "12-16,21";
+            case 7: return "30-31";
+            default: return "";
+        }
+    };
+    CHECK(topology.select("0-3,7,9",cpus)==std::vector<int>({3,7}));
+    CHECK(topology.select("0-4,7,9",cpus)==std::vector<int>({3,4}));
+    CPU_CLR(11,&topology.allowed);
+    CHECK(topology.select("0-3,7,9",cpus)==std::vector<int>({7}));
+    topology.memory=numa_ids("0,7-");
+    CHECK(topology.select("0-3,7,9",cpus).empty());
+#endif
     CHECK(consumption({true, false, false}) == Consumption::direct);
     CHECK(consumption({true, true, true}) == Consumption::direct);
     CHECK(consumption({false, true, true}) == Consumption::wrap);
