@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import statistics
 
 ROOT = Path(__file__).resolve().parents[1]
 QUERY = 'Explain how a compiler optimizes matrix multiplication, with a worked example.'
@@ -18,6 +19,8 @@ def main():
         p.add_argument(name, type=Path)
     p.add_argument('--threads', type=int, default=14)
     p.add_argument('--split', default='off')
+    p.add_argument('--tp', choices=['off','head','dense','compare'], default='off',
+                   help='Compare a pinned first-node baseline, layer split and row-sharded projections')
     p.add_argument('--mtp', action='store_true')
     p.add_argument('--batch', choices=['audit','commit'])
     p.add_argument('--scan',action='store_true')
@@ -34,6 +37,8 @@ def main():
     p.add_argument('--runs', type=int, default=1)
     p.add_argument('--timeout', type=int, default=600)
     a = p.parse_args()
+    if a.tp!='off' and (a.split=='off' or sys.platform!='linux'):
+        p.error('tensor parallelism requires Linux and --split FIRST:SECOND:LAYER')
     if a.batch and (a.slots or a.qsa):
         p.error('batch verification requires resident experts and <=2048 tokens')
     if a.scan and not a.slots or a.recent_bias and not a.learned:
@@ -63,21 +68,25 @@ def main():
         with prompt.open('xb') as f:
             f.write(data * 4)
     warmup, count = (0, 7) if a.smoke or a.qsa else (10, 100)
-    modes = [('actual', 'off', False)]
-    if a.split != 'off':
-        modes.append(('actual', a.split, False))
-    if a.learned:
-        modes.append(('learned', a.split, False))
-    elif not a.slots:
-        modes.append(('history', a.split, False))
-    if a.mtp:
-        modes.append(('learned' if a.learned else 'actual', a.split, True))
-    if a.batch:
-        modes.append(('actual',a.split,a.batch))
+    modes = [('actual', 'off', False, 'off')]
+    variants = ['off','head','dense'] if a.tp=='compare' else list(dict.fromkeys(['off',a.tp]))
+    for tp in variants:
+        if a.split != 'off':
+            modes.append(('actual',a.split,False,tp))
+        if a.learned:
+            modes.append(('learned',a.split,False,tp))
+        elif not a.slots and a.tp=='off':
+            modes.append(('history',a.split,False,tp))
+        if a.mtp:
+            modes.append(('learned' if a.learned else 'actual',a.split,True,tp))
+        if a.batch:
+            modes.append(('actual',a.split,a.batch,tp))
     baseline = None
-    for route, split, mtp in modes:
+    summary = {}
+    for route, split, mtp, tp in modes:
         key = route + ('-split' if split != 'off' else '') + ('-mtp' if mtp else '')
         if isinstance(mtp,str): key+='-'+mtp
+        if tp!='off': key+='-'+tp
         env = os.environ.copy()
         env.pop('EDGE0_TEACHER_TRACE', None)
         for k, enabled in [('EDGE0_MAP_EXPERTS', a.mapped), ('EDGE0_MTP', mtp),
@@ -91,6 +100,11 @@ def main():
                '--memory-budget', str(a.budget), '--temperature', '0', '--presence-penalty', '0',
                '--thinking', 'on' if a.smoke else 'off',
                '--model-option', 'routing=' + route, '--model-option', 'numa_split=' + split]
+        if tp!='off':
+            cmd += ['--model-option','tensor_parallel='+tp]
+        if a.tp!='off' and split=='off':
+            first = str(int(a.split.split(':')[0]))
+            cmd = ['numactl','--cpunodebind='+first,'--membind='+first] + cmd
         if sys.platform == 'linux' and Path('/usr/bin/time').exists():
             cmd = ['/usr/bin/time', '-v', '-o', str(a.out / (key + '.time'))] + cmd
         if a.qsa:
@@ -131,6 +145,8 @@ def main():
                 print({k:v for k,v in r.items() if k.startswith('mtp_')})
             if isinstance(mtp,str) and not r['mtp_batches']:
                 raise SystemExit('no two-row verification ran')
+            if mtp=='audit' and (not r['mtp_compared'] or r['mtp_drift']):
+                raise SystemExit(f'{key}: serial logit audit failed; inspect {path}')
             print(key, 'prompt', r['input_count'], 'decode', round(count / r['decode_seconds'], 3),
                   'ledger bytes', peak, 'first IDs', ids[:8], flush=True)
             if a.length_627 and r['input_count'] != 627:
@@ -141,6 +157,15 @@ def main():
                 print('WARNING: original text does not tokenize to 627; not a 627-token acceptance run')
             if peak > a.budget:
                 raise SystemExit('ledger exceeded budget')
+        speed=statistics.median(count/r['decode_seconds'] for r in runs)
+        control=key.removesuffix('-'+tp) if tp!='off' else 'actual'
+        ref=summary[control]['median_tok_s'] if control in summary else speed
+        summary[key]=dict(median_tok_s=speed,relative_to=control,speedup=speed/ref,
+                          peak_ledger_bytes=max(r['memory_snapshot']['ledger']['peak_bytes'] for r in runs),
+                          input_tokens=runs[0]['input_count'],timed_tokens=count,runs=len(runs))
+        print(key,'median',round(speed,3),'tok/s, ratio vs',control,round(speed/ref,3))
+    with (a.out/'summary.json').open('x',encoding='utf-8') as f:
+        json.dump(summary,f,indent=2)
 
 
 if __name__ == '__main__':

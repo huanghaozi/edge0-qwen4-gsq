@@ -42,7 +42,7 @@ if [[ ${GSQ_SVE:-0} == 1 ]]; then
 fi
 cmake -S "$root" -B "$out/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
     -DMOE_BUILD_TESTS=OFF -DMOE_BUILD_EXAMPLES=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
-    -DGGML_CCACHE=OFF -DGGML_CPU_ARM_ARCH=armv9-a+dotprod+i8mm+bf16 -DCMAKE_CXX_FLAGS=-mtune=neoverse-n2 \
+    -DGGML_CCACHE=OFF -DGGML_CPU_ARM_ARCH=armv9-a+dotprod+i8mm+bf16 -DCMAKE_CXX_FLAGS="$cflags" \
     -DCMAKE_C_FLAGS="$cflags"
 cmake --build "$out/build" -j "${JOBS:-8}" --target edge0-infer
 bin=$out/build/bin/edge0-infer

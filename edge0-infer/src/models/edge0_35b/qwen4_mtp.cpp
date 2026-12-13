@@ -26,7 +26,7 @@ ggml_tensor* qwen4_mtp_history(ggml_context* c, ggml_tensor* rows, ggml_tensor* 
 }
 
 Result<DraftOutput> qwen4_mtp_reference(ggml_context* c, const DraftWeights& weights, ggml_tensor* tokens,
-    ggml_tensor* previous, ggml_tensor* positions, const DraftKV* cache) {
+    ggml_tensor* previous, ggml_tensor* positions, const DraftKV* cache, const DraftHead& head) {
     constexpr int d=2048, hc=4, wide=hc*d, heads=16, kvheads=2, hd=256, top=8, experts=256;
     constexpr float eps=1e-6f;
     if (!c || !weights || !tokens || !previous || !positions || !ggml_is_vector(tokens) ||
@@ -113,7 +113,11 @@ Result<DraftOutput> qwen4_mtp_reference(ggml_context* c, const DraftWeights& wei
         auto* shared=mm("ffn_down_shexp",ggml_mul(c,ggml_silu(c,mm("ffn_gate_shexp",f,512)),mm("ffn_up_shexp",f,512)),d);
         shared=ggml_mul(c,shared,ggml_sigmoid(c,mm("ffn_gate_inp_shexp",f,1)));
         x=combine(x,ggml_add(c,sum,shared),inject);
-        return DraftOutput{ggml_reshape_1d(c,x,wide),mm("output",mix("nextn.hc_head",x,nullptr),248320),
+        auto* mixed=mix("nextn.hc_head",x,nullptr);
+        auto* logits=head?head(mixed):mm("output",mixed,248320);
+        if(!logits || logits->ne[0]!=248320 || !ggml_is_vector(logits))
+            return Error{ErrorCategory::incompatible,"Invalid MTP output projection"};
+        return DraftOutput{ggml_reshape_1d(c,x,wide),logits,
                            cache?k->src[0]:nullptr,cache?v->src[0]:nullptr};
     } catch(const Error& err) { return err; }
 }

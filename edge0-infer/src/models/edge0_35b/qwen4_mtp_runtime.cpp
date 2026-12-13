@@ -55,7 +55,14 @@ Result<std::int32_t> qwen4_mtp_draft(model::LoadedModel& model, exec::Budget& bu
         };
         DraftKV cache{take(graph->bind_states(next->key)),take(graph->bind_states(next->value)),
                       static_cast<std::int64_t>(offset)};
-        auto draft=take(qwen4_mtp_reference(graph->context(),weight,ids,hidden,pos,&cache));
+        DraftHead head;
+        if(model.numa && resident.count("base:output.weight:left")) head=[&](ggml_tensor* x) {
+            auto* left=weight("output.weight:left");
+            auto* right=weight("output.weight:right");
+            if(!left || !right) throw Error{ErrorCategory::incompatible,"Missing MTP output shard"};
+            return exec::parallel_mm(graph->context(),left,right,x,model.numa);
+        };
+        auto draft=take(qwen4_mtp_reference(graph->context(),weight,ids,hidden,pos,&cache,head));
         take(graph->bind_state_write(next->key,draft.key_write));
         take(graph->bind_state_write(next->value,draft.value_write));
         auto choice=take(append_greedy(*graph,draft.logits));

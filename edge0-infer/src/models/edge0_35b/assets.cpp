@@ -1,5 +1,6 @@
 // Modified for the independent Qwen4 GSQ CPU port; see repository NOTICE.
 #include "models/edge0_35b/assets.h"
+#include "exec/numa.h"
 #include "models/edge0_35b/text.h"
 #include "models/edge0_35b/qwen4_text.h"
 #include "models/edge0_35b/output.h"
@@ -466,7 +467,27 @@ public:
             return d;
         } catch(const std::exception& e) { return Error{ErrorCategory::incompatible,e.what()}; }
     }
+    static bool dense_projection(const std::string& name) {
+        if(name=="output_hc_down.weight" || name=="output_hc_up.weight") return true;
+        // NextN uses its own unsharded block, but shares the vocabulary projection.
+        if(name.rfind("blk.",0)!=0 || name.rfind("blk.40.",0)==0) return false;
+        const auto dot=name.find('.',4);
+        if(dot==std::string::npos) return false;
+        const auto op=name.substr(dot+1);
+        return op=="attn_qkv_gate.weight" || op=="attn_q.weight" || op=="attn_k.weight" || op=="attn_v.weight" ||
+               op=="attn_output.weight" || op=="ssm_out.weight" || op=="hc_attn_down_inject.weight" ||
+               op=="hc_ffn_down_inject.weight" || op=="hc_attn_up.weight" || op=="hc_ffn_up.weight";
+    }
     Result<WeightDescription> describe_weight_storage(const AssetView& assets,const ModelOptions& opts) const override {
+        const auto tp=opts.count("tensor_parallel")?opts.at("tensor_parallel"):"off";
+        if(tp!="off") {
+            if(tp!="head" && tp!="dense") return Error{ErrorCategory::invalid_argument,"tensor_parallel must be off, head or dense"};
+            if(!opts.count("numa_split") || opts.at("numa_split")=="off")
+                return Error{ErrorCategory::invalid_argument,"tensor_parallel requires strict numa_split"};
+            auto split=exec::parse_numa_split(opts.at("numa_split"),40);
+            if(!split) return split.error();
+            if(!assets.at("base").tensors.count("output.weight")) return Error{ErrorCategory::incompatible,"Missing output.weight"};
+        }
         const auto mode=opts.count("experts")?opts.at("experts"):"resident";
         const auto routing=opts.count("routing")?opts.at("routing"):"actual";
         const bool slots=mode=="slots";
@@ -479,7 +500,8 @@ public:
         if(routing=="learned" && !assets.count("prerouter"))
             return Error{ErrorCategory::incompatible,"routing=learned requires catalog role prerouter (prerouter.gguf)"};
         WeightDescription result;
-        result.configuration={{"routing",{"actual","history","learned"},"actual"},{"experts",{"resident","slots"},"resident"},{"numa_split",{},"off"}};
+        result.configuration={{"routing",{"actual","history","learned"},"actual"},{"experts",{"resident","slots"},"resident"},{"numa_split",{},"off"},
+                              {"tensor_parallel",{"off","head","dense"},"off"}};
         if(routing=="learned") {
             auto limit=parse_count(opts.count("prefetch_k")?opts.at("prefetch_k"):"2");
             if(!limit || limit.value()<1 || limit.value()>8)
@@ -534,6 +556,18 @@ public:
                 continue;
             }
             size_t nd=4; while(nd>1 && t.ne[nd-1]==1) --nd;
+            if(role=="base" && tp!="off" && (t.name=="output.weight" || (tp=="dense" && dense_projection(t.name)))) {
+                if(nd!=2 || t.ne[1]<=0 || t.ne[1]%2) return Error{ErrorCategory::incompatible,"Invalid row split: "+t.name};
+                const auto rows=t.ne[1]/2;
+                for(int lane=0;lane<2;++lane) {
+                    auto part=locate_slice(t,lane*rows,rows); if(!part) return part.error();
+                    const auto& s=part.value();
+                    result.resident.push_back({role+":"+t.name+(lane?":right":":left"),role,t.name,
+                        {s.path,s.offset,size_t(s.bytes),{type,{t.ne[0],rows}}},
+                        lane?ResidentWeight::Placement::second:ResidentWeight::Placement::first});
+                }
+                continue;
+            }
             auto s=locate_slice(t,0,t.ne[nd-1]); if(!s) return s.error();
             result.resident.push_back({role+":"+t.name,role,t.name,{s.value().path,s.value().offset,size_t(s.value().bytes),{type,{t.ne.begin(),t.ne.begin()+nd}}}});
           }

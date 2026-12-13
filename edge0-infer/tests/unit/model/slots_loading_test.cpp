@@ -20,7 +20,14 @@ struct Fake final:model::Adapter {
         weights::Source source{tensor.path,tensor.offset,16,{GGML_TYPE_F32,{4}}};
         model::WeightDescription d;d.resident.push_back({"a","base","a",source});
         d.configuration={{"numa_split",{},"off"}};
-        if(split_weights) d.resident.push_back({"b","base","blk.1.weight",source});
+        if(split_weights) {
+            d.resident.push_back({"b","base","blk.1.weight",source});
+            using Placement=model::ResidentWeight::Placement;
+            weights::Source half{tensor.path,tensor.offset,8,{GGML_TYPE_F32,{2,1}}};
+            d.resident.push_back({"left","base","output.weight",half,Placement::first});
+            half.offset+=half.bytes;
+            d.resident.push_back({"right","base","output.weight",half,Placement::second});
+        }
         if(slots) {
             weights::PoolDescription pool;pool.slots=2;
             for(auto& layout:pool.projections)layout=source.layout;
@@ -72,7 +79,9 @@ int main(int argc,char** argv) {
                 const auto& model=*loaded.value();
                 CHECK(model.numa && model.numa==model.stages.numa);
                 CHECK(model.resident.at("a").storage!=model.resident.at("b").storage);
-                CHECK(reads==2);
+                CHECK(model.resident.at("left").storage==model.resident.at("a").storage);
+                CHECK(model.resident.at("right").storage==model.resident.at("b").storage);
+                CHECK(reads==4);
             } else {
                 CHECK(loaded.error().category==ErrorCategory::unsupported && reads==0);
             }

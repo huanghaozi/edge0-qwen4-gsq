@@ -4,6 +4,9 @@
 #if defined(__linux__) && !defined(__ANDROID__)
 #include "ggml-backend-impl.h"
 #include "platform/numa.h"
+#ifndef EDGE0_NO_LINKED_CPU
+#include "exec/row_workers.h"
+#endif
 #include <condition_variable>
 #include <future>
 #include <thread>
@@ -44,6 +47,7 @@ thread_local std::string alloc_failure;
 }
 struct NumaLane::Impl {
     platform::NumaNode node;
+    int row_threads = 0;
     std::weak_ptr<Backend> owner;
     ggml_backend_buffer_type type{};
     std::thread worker;
@@ -68,6 +72,7 @@ struct NumaLane::Impl {
     Status start(const std::shared_ptr<Backend>& backend, int id) {
         owner = backend;
         if (auto why=node.discover(id); !why.empty()) return unsupported(why);
+        row_threads = std::min(node.cpu_count(), backend->facility->cpu_threads());
         type = *ggml_backend_cpu_buffer_type();
         type.context = this; type.device = backend->facility->device();
         type.iface.alloc_buffer = allocate;
@@ -100,6 +105,26 @@ struct NumaLane::Impl {
     }
 };
 NumaLane::NumaLane() : impl_(new Impl) {}
+#ifndef EDGE0_NO_LINKED_CPU
+void NumaSplit::start_rows() {
+    auto rows = std::make_shared<RowWorkers>();
+    for (int i = 0; i < 2; ++i) {
+        auto* lane = lanes_[i].get();
+        if (!rows->start(i, lane->impl_->row_threads, lane->buffer_type(),
+                         [lane] { return !lane->bind_loader_thread(); })) return;
+    }
+    rows_ = std::move(rows);
+}
+ggml_tensor* parallel_mm(ggml_context* ctx, ggml_tensor* a, ggml_tensor* b, ggml_tensor* x,
+                         const std::shared_ptr<NumaSplit>& split) {
+    if (!split) return nullptr;
+    try {
+        std::call_once(split->start_rows_, &NumaSplit::start_rows, split.get());
+    } catch (const std::system_error&) { return nullptr; }
+      catch (const std::bad_alloc&) { return nullptr; }
+    return split->rows_ ? split->rows_->build(ctx, a, b, x) : nullptr;
+}
+#endif
 Status NumaLane::bind_loader_thread() const {
     if (auto why = impl_->node.bind_thread(); !why.empty()) return unsupported(why);
     return {};
@@ -129,6 +154,10 @@ ggml_backend_buffer_type_t NumaLane::buffer_type() const { return nullptr; }
 Error NumaLane::allocation_error() const { return unsupported("requires Linux"); }
 bool NumaLane::matches(const std::shared_ptr<Backend>&) const { return false; }
 Result<ggml_status> NumaLane::compute(const Backend&,ggml_cgraph*,ggml_cgraph*) { return allocation_error(); }
+#endif
+#if !defined(__linux__) || defined(__ANDROID__) || defined(EDGE0_NO_LINKED_CPU)
+ggml_tensor* parallel_mm(ggml_context*, ggml_tensor*, ggml_tensor*, ggml_tensor*,
+                         const std::shared_ptr<NumaSplit>&) { return nullptr; }
 #endif
 NumaLane::~NumaLane() = default;
 Result<std::shared_ptr<NumaSplit>> NumaSplit::create(const std::string& text,std::size_t layers,const Stages& stages) {

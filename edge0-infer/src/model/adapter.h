@@ -1,3 +1,4 @@
+// Modified for the independent Qwen4 GSQ CPU port; see repository NOTICE.
 #pragma once
 #include "model/asset_index.h"
 #include "model/text.h"
@@ -31,6 +32,7 @@ using ModelOptions = std::map<std::string, std::string>;
 struct ResidentWeight {
     std::string id, role, name;
     weights::Source source;
+    enum class Placement { layer, first, second } placement = Placement::layer;
 };
 enum class StorageStages { prefill, decode, both };
 struct WeightDescription {

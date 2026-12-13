@@ -36,6 +36,7 @@ public:
         mask_.assign(static_cast<std::size_t>(id)/bits+1,0); mask_.back() = 1UL << (id%bits);
         return {};
     }
+    int cpu_count() const { return CPU_COUNT(&cpus_); }
     std::string bind_thread() const {
         if (sched_setaffinity(0,sizeof(cpus_),&cpus_) != 0) return error("sched_setaffinity",errno);
         // The kernel subtracts one from maxnode before copying the mask.

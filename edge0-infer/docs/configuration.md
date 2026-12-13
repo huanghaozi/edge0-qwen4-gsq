@@ -135,6 +135,18 @@ bash tools/qwen4_n2.sh /models/gsq --length-627 --slots 32 --scan --budget 60000
 ```
 
 `SPLIT=0:1:20` places layers on two nodes. `THREADS` controls CPU workers.
+Add `--tp compare --runs 3` to compare a first-node-only `numactl` run, layer
+placement alone, vocabulary row splitting (`tensor_parallel=head`), and
+selected dense row splits (`tensor_parallel=dense`). The latter includes
+the vocabulary, attention, DeltaNet output and HC projections, not expert
+weights. `--tp head` omits the dense trial. Each group can use up to `THREADS`
+workers **per node**. Compare CPU counts as well as throughput. The pinned
+baseline needs enough free RAM on the first node. No mode is enabled by default.
+The bench requires matching greedy tokens and writes `summary.json` with
+median rates. `--batch audit` additionally rejects any serial logit drift.
+These are experimental Linux CPU options; single-node tests validate the
+math and failure paths, not dual-node throughput. For Windows MinGW builds,
+use an ASCII-only checkout path. Use Python 3.9 or newer for these tools.
 `GSQ_PAIR` selects stock (0), Q5_K dual SDOT (1), shared experts I8MM (2),
 or both (3). `GSQ_SVE=1` enables the optional SVE2 IQ path at 128-bit VL.
 `GSQ_Q5=1` selects a separate single-row Q5_K variant. Microbenchmarks do not

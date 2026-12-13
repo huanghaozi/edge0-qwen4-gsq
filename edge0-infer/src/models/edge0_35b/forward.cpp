@@ -164,6 +164,11 @@ struct Builder {
     // Mathematical references: llama.cpp 7ab4ee7 src/llama-graph.cpp,
     // llm_graph_context::build_lora_mm / build_lora_mm_id / build_norm.
     ggml_tensor* mm(const std::string& name,ggml_tensor* x,ggml_tensor* ids=nullptr) {
+        if(model->numa && !ids && model->resident_on(execution_backend(model,request)).count("base:"+name+":left")) {
+            auto* y=exec::parallel_mm(c,weight(name+":left"),weight(name+":right"),x,model->numa);
+            if(!y) throw Error{ErrorCategory::unsupported,"Unsupported tensor parallel projection: "+name};
+            return y;
+        }
         auto* w=weight(name);
         auto multiply=[&](ggml_tensor* a,ggml_tensor* b) {
             return ids?ggml_mul_mat_id(c,a,b,ids):ggml_mul_mat(c,a,b);

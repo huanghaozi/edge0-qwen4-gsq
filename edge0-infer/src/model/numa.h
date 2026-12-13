@@ -33,7 +33,10 @@ inline exec::Status load_numa_weights(LoadedModel& model,const WeightDescription
     std::map<std::pair<std::string,std::size_t>,std::vector<const ResidentWeight*>> groups;
     for (const auto& weight:description.resident) {
         auto layer=numa_weight_layer(weight.name,layers,nextn); if (!layer) return layer.error();
-        groups[{weight.role,layer.value()<boundary ? 0 : boundary}].push_back(&weight);
+        using Placement=ResidentWeight::Placement;
+        const bool first=weight.placement==Placement::first ||
+            (weight.placement==Placement::layer && layer.value()<boundary);
+        groups[{weight.role,first ? 0 : boundary}].push_back(&weight);
     }
     struct Pending { std::shared_ptr<weights::Storage> storage; std::vector<weights::LoadItem> items; };
     std::vector<Pending> pending;

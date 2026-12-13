@@ -13,6 +13,8 @@ int main(int argc,char** argv) {
         const auto& qwen=models::edge0_35b::qwen4_adapter();
         auto assets=fixture::metadata(2,16,2);
         for(const model::ModelOptions& options:std::vector<model::ModelOptions>{
+            {{"tensor_parallel","bad"}},{{"tensor_parallel","head"}},{{"tensor_parallel","dense"},{"numa_split","off"}},
+            {{"tensor_parallel","head"},{"numa_split","0:0:20"}},{{"tensor_parallel","dense"},{"numa_split","0:1:40"}},
             {{"slot_policy","scan"}},{{"experts","slots"},{"slot_policy","bad"}},
             {{"experts","slots"},{"recent_bias","1"}},
             {{"experts","slots"},{"routing","learned"},{"recent_bias","1001"}},
@@ -32,6 +34,32 @@ int main(int argc,char** argv) {
         auto scan=take(qwen.describe_weight_storage(assets,opts));
         CHECK(scan.pools.size()==40);
         for(const auto& pool:scan.pools) CHECK(pool.scan_resistant);
+        for(const std::string name:{"output.weight","blk.0.attn_qkv_gate.weight","blk.39.attn_k.weight",
+                                    "blk.39.hc_ffn_down_inject.weight","output_hc_up.weight","blk.40.attn_q.weight"})
+            assets["base"].tensors[name]={name,"base","dummy","q8_0",{64,6,1,1},{34,68,408,408},128,408,32};
+        for(const std::string mode:{"resident","slots"}) for(const std::string tp:{"off","head","dense"}) {
+            auto desc=take(qwen.describe_weight_storage(assets,{{"experts",mode},{"tensor_parallel",tp},{"numa_split","1:0:20"}}));
+            CHECK(desc.pools.size()==(mode=="slots"?40u:0u));
+            size_t shards=0,bytes=0;
+            for(const auto& w:desc.resident) {
+                if(w.source.layout.type!=GGML_TYPE_Q8_0) continue;
+                bytes+=w.source.bytes;
+                const bool split=w.name=="output.weight"?tp!="off":tp=="dense" && w.name!="blk.40.attn_q.weight";
+                using Placement=model::ResidentWeight::Placement;
+                if(!split) {
+                    CHECK(w.id=="base:"+w.name && w.placement==Placement::layer && w.source.bytes==408);
+                    continue;
+                }
+                const bool right=shards++%2;
+                CHECK(w.id=="base:"+w.name+(right?":right":":left"));
+                CHECK(w.placement==(right?Placement::second:Placement::first));
+                CHECK(w.source.bytes==204 && w.source.offset==(right?332u:128u));
+                CHECK(w.source.layout.dimensions==std::vector<std::int64_t>({64,3}));
+            }
+            CHECK(bytes==6*408 && shards==(tp=="dense"?10u:tp=="head"?2u:0u));
+        }
+        assets["base"].tensors.at("output.weight").ne[1]=5;
+        CHECK(!qwen.describe_weight_storage(assets,{{"tensor_parallel","head"},{"numa_split","0:1:20"}}));
         std::array<float,256> logits{};
         std::fill_n(logits.begin(),8,0.75f);
         const std::vector<std::int32_t> actual{255,11}, previous{255,10};

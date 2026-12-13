@@ -9,6 +9,12 @@ struct NumaLayout {
 };
 Result<NumaLayout> parse_numa_split(const std::string&, std::size_t layers);
 
+// Contiguous [K,M0], [K,M1] and F32 [K,N] -> F32 [M0+M1,N].
+// Returns nullptr on unsupported inputs or worker setup failure. Keep split alive through compute.
+ggml_tensor* parallel_mm(ggml_context*, ggml_tensor* left, ggml_tensor* right, ggml_tensor* x,
+                         const std::shared_ptr<NumaSplit>&);
+class RowWorkers;
+
 class NumaLane {
 public:
     ~NumaLane();
@@ -29,9 +35,14 @@ public:
     const NumaLayout& layout() const { return layout_; }
 private:
     friend class NumaAllocation;
+    friend ggml_tensor* parallel_mm(ggml_context*, ggml_tensor*, ggml_tensor*, ggml_tensor*,
+                                    const std::shared_ptr<NumaSplit>&);
     explicit NumaSplit(NumaLayout layout) : layout_(layout) {}
+    void start_rows();
     NumaLayout layout_;
     std::array<std::shared_ptr<NumaLane>, 2> lanes_;
+    std::once_flag start_rows_;
+    std::shared_ptr<RowWorkers> rows_;
 };
 // Lexical allocation context; never changes the caller's CPU affinity or memory policy.
 class NumaAllocation {

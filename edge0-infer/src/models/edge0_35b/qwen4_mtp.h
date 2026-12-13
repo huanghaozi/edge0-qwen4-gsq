@@ -20,6 +20,7 @@ ggml_tensor* qwen4_mtp_input(ggml_context*, ggml_tensor* embeddings, ggml_tensor
 
 struct DraftOutput { ggml_tensor *hidden, *logits, *key_write, *value_write; };
 using DraftWeights = std::function<ggml_tensor*(const std::string&)>;
+using DraftHead = std::function<ggml_tensor*(ggml_tensor*)>;
 
 struct DraftKV {
     ggml_tensor *key, *value;
@@ -30,5 +31,5 @@ ggml_tensor* qwen4_mtp_history(ggml_context*, ggml_tensor* rows, ggml_tensor* st
 // Without KV, tokens/hidden cover the entire prefix. With KV, pass only new rows.
 // At <=2048 tokens QSA keeps every complete pool and its tail. Longer prefixes must use the indexer.
 Result<DraftOutput> qwen4_mtp_reference(ggml_context*, const DraftWeights&, ggml_tensor* tokens,
-    ggml_tensor* previous, ggml_tensor* positions, const DraftKV* cache=nullptr);
+    ggml_tensor* previous, ggml_tensor* positions, const DraftKV* cache=nullptr, const DraftHead& head={});
 }
