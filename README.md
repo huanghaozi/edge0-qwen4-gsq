@@ -4,6 +4,12 @@
 
 [编译好的 Linux 发行包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases) · [可选预测头](https://huggingface.co/huanghaozi/edge0-qwen4-gsq-prerouter) · [上游主模型](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [配置参考](edge0-infer/docs/configuration.md)
 
+## 已经有模型，直接测试双 NUMA
+
+从 [GitHub Release](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/latest) 下载并解压 N2 包，在解压目录里运行 **`bash n2.sh`**。默认读取 `/storage/models/gsq`，要求 `/storage/tmp` 可写。脚本串行完成内核检查、矩阵扫描、中文推理、算子分析、TP 及线程对照、可用的 Linux perf 采样和融合一致性与速度验证。只跑原来四组用 `bash n2.sh cases`。每次运行都会打印本轮中文报告和本地统计包路径。
+
+用 `bash n2.sh --dry-run` 查看计划。详见包内 `N2.zh-CN.md` 或[在线中文测试指南](https://github.com/huanghaozi/edge0-qwen4-gsq/blob/main/edge0-infer/N2.zh-CN.md)。单节点设备请使用下文的单节点测试，双节点脚本会拒绝单节点推理结果。
+
 ## 1. 在联网电脑下载
 
 下载对应的 `edge0-gsq-linux-*.tar.gz` 和 `SHA256SUMS`。双 N2 选 `neoverse-n2`（ARMv9、SVE2、I8MM、BF16、DOTPROD），其他兼容 ARM64 选 `aarch64`（ARMv8.2、FP16、DOTPROD），x86-64 选 `x86_64`（v3）。Linux glibc 2.35+，Bash，Python 3.10+ 标准库；不需要联网安装 NumPy、PyTorch、numactl 或 Hugging Face CLI。源码压缩包不包含二进制。
@@ -68,7 +74,7 @@ EDGE0_TP_PROFILE="$PLAN" bash tools/gsq.sh run --model "$MODEL" --device cpu --t
 
 发行版另有 `bash tools/gsq.sh latency "$MODEL" --ops 2 --runs 1 --tokens 8`。`ops.csv` 按 GGML 操作累计统计，`leader_ms` 包含算子内部同步，`wait_ms` 只计主线程在算子之间的屏障等待，不可当成所有线程的空闲总量。当前源码为 Qwen4 槽池三类图显式标记阶段。其他图仍按张量宽度推断，单位置预填尾和批量核验可能误分类。`--poll 0` 可对照 GGML 在图间直接休眠的效果。正式测速禁用 `--ops`，以 `summary.csv` 为准。
 
-### 实验性单位置融合（v0.3.4 之后的源码）
+### 实验性单位置融合（v0.3.5 起）
 
 `EDGE0_QWEN4_FUSION` 默认 `off`。`exact` 将 HC 四路门控与求和、残差注入、注意力输出门控和专家加权和分别合并，并使用 GGML 的双输入 SwiGLU。保留全部八个专家和原有累加次序，分别舍入乘法和加法。预填和双行核验仍走原图。另有 `fast` 只在大向量门控上使用七次多项式近似指数。已在真实模型上观察到贪心输出分叉，请勿将其计入等价加速或与 MTP 批量核验组合。
 

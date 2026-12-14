@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
+if [[ ${1:-} == n2 ]]; then
+    shift
+    for arg in "$@"; do
+        case "$arg" in
+            --dry-run|-h|--help) exec python3 -X utf8 -B "$here/validation/n2_suite.py" "$@" ;;
+        esac
+    done
+    source "$here/gsq_env.sh"
+    exec python3 -X utf8 -B "$here/validation/n2_suite.py" "$@"
+fi
 source "$here/gsq_env.sh"
 root=$(dirname "$here")
 bin=${EDGE0_BIN_DIR:-$root/bin}

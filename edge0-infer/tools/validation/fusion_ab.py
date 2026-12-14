@@ -84,6 +84,7 @@ def main():
     p.add_argument('--length-627', action='store_true', help='also time independent processes in alternating order')
     p.add_argument('--runs', type=int, default=3, help='timed repetitions per mode')
     p.add_argument('--timeout', type=int, default=1200, help='seconds per process')
+    p.add_argument('--out', type=Path, help='new, private output directory')
     a = p.parse_args()
     if not (1 <= a.threads <= 256 and 1 <= a.tp_threads <= 256 and 8 <= a.slots <= 256
             and 0 < a.budget <= 16000000000 and min(a.runs, a.timeout) > 0):
@@ -103,7 +104,9 @@ def main():
     if not a.resident:
         common += ['--model-option', 'experts=slots', '--model-option', f'expert_slots={a.slots}']
     scratch = Path(os.environ.get('EDGE0_TMPDIR', '/storage/tmp')).resolve(strict=True)
-    out = Path(tempfile.mkdtemp(prefix='edge0-fusion.', dir=scratch))
+    out = a.out or Path(tempfile.mkdtemp(prefix='edge0-fusion.', dir=scratch))
+    if a.out:
+        out.mkdir(mode=0o700)
     print('Results:', out, flush=True)
     env = dict(os.environ, EDGE0_QWEN4_SLOT_TRANSFERS='1', TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
     for key in ('EDGE0_MTP', 'EDGE0_MTP_BATCH', 'EDGE0_MTP_COMMIT', 'EDGE0_MAP_EXPERTS', 'EDGE0_TEACHER_TRACE'):
@@ -123,7 +126,7 @@ def main():
         lines = log.read_text(encoding='utf8', errors='replace').splitlines()
         if process.returncode:
             raise SystemExit(f'{label} failed ({process.returncode}), inspect {log}')
-        if a.split != 'off' and not any('NUMA: selected nodes' in s for s in lines):
+        if a.split != 'off' and not any('NUMA: selected nodes' in s and 'strict)' in s for s in lines):
             raise SystemExit(f'{label} did not use a strict NUMA split, inspect {log}')
         if command == 'run':
             # Per position: 81 HC mixes, 80 residuals, 40 gates and 40 expert sums.

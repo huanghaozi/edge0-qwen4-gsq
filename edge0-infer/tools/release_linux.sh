@@ -31,14 +31,24 @@ package() {
     cp -R "$root/tools/validation" "$pkg/tools/"
     cp "$root/tests/fixtures/bench/library-report-prompt-head.txt" "$pkg/tests/fixtures/bench/"
     cp "$root/../"{README.md,LICENSE,NOTICE} "$pkg/"
+    cp "$root/"{n2.sh,N2.zh-CN.md} "$pkg/"
     cp "$root/third_party/GGML_LICENSE" "$root/src/app/text/LICENSE.llama.cpp" "$root/third_party/nlohmann-json/LICENSE.MIT" "$pkg/licenses/"
     cp "$root/third_party/cpp-httplib/LICENSE" "$pkg/licenses/httplib-LICENSE"
-    chmod 755 "$pkg/tools/gsq.sh" "$pkg/bin/"*
+    chmod 755 "$pkg/n2.sh" "$pkg/tools/gsq.sh" "$pkg/bin/"*
     for f in "$pkg/bin/"*; do
-        strip "$f"
+        # Keep function names for offline perf report, without DWARF or build paths.
+        if [[ $f == */edge0-infer ]]; then
+            strip --strip-debug "$f"
+            readelf -SW "$f" | grep ' \.symtab '
+        else
+            strip "$f"
+        fi
         readelf -d "$f" | grep NEEDED
     done
     git -C "$root" rev-parse HEAD > "$pkg/COMMIT"
+    "$pkg/n2.sh" --dry-run
+    python3 -B -S -m unittest discover -s "$pkg/tools/validation" -p 'test_n2*.py' -q
+    python3 -B -S -m unittest discover -s "$pkg/tools/validation" -p 'test_fusion*.py' -q
     tar -czf "$dest/$name.tar.gz" -C "$work" "$name"
 }
 mkdir "$work/src"

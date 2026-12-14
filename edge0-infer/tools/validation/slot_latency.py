@@ -18,6 +18,8 @@ def main():
     p.add_argument('--slots',type=int,nargs='+',default=[32])
     p.add_argument('--runs',type=int,default=2)
     p.add_argument('--timeout',type=int,default=600)
+    p.add_argument('--out',type=Path,help='new, private output directory')
+    p.add_argument('--require-dual',action='store_true',help='reject runs without strict dual NUMA placement')
     p.add_argument('--tp',nargs='+',choices=['off','head','dense','auto'],default=['off'])
     p.add_argument('--tp-threads',type=int,choices=range(1,257),metavar='N')
     p.add_argument('--profile',type=Path)
@@ -33,7 +35,8 @@ def main():
     if min(args.threads,args.runs,args.budget)<1 or args.tokens<2 or not all(8<=s<=256 for s in args.slots):
         p.error('invalid workload')
     scratch=Path(os.environ.get('EDGE0_TMPDIR','/storage/tmp')).resolve(strict=True)
-    out=Path(tempfile.mkdtemp(prefix='edge0-profile.',dir=scratch))
+    out=args.out or Path(tempfile.mkdtemp(prefix='edge0-profile.',dir=scratch))
+    if args.out: out.mkdir(mode=0o700)
     print('Logs:',out,flush=True)
     env=dict(os.environ,TMPDIR=str(scratch),TMP=str(scratch),TEMP=str(scratch),EDGE0_QWEN4_SLOT_TRANSFERS='1')
     env['EDGE0_GSQ_PROFILE']=str(args.ops)
@@ -58,8 +61,13 @@ def main():
             (out/(label+'.txt')).write_bytes(run.stdout)
             lines=run.stderr.decode(errors='replace').splitlines()
             if run.returncode: raise SystemExit(f'{label}: {lines[-1:]}; see {out}')
+            if args.require_dual and not any('NUMA: selected nodes' in s and 'strict)' in s for s in lines):
+                raise SystemExit(f'{label}: no strict NUMA split, see {out}')
+            if args.ops and not any(s.startswith('gsq-profile phase=decode op=') for s in lines):
+                raise SystemExit(f'{label}: missing decode profiling, see {out}')
             row=next(json.loads(s) for s in lines if s.startswith('{"stop_reason"'))
-            if not row['state_valid'] or row['generated_count']<2: raise SystemExit(label+': no valid decode window')
+            if not row['state_valid'] or not row['input_complete'] or row['generated_count']<2:
+                raise SystemExit(label+': no valid decode window')
             if baseline is None: baseline=run.stdout
             if baseline!=run.stdout: raise SystemExit(label+': generated text differs; inspect logs')
             print(label, 'tok/s',round(row['request_summary']['decode_tokens_per_second'],3),
