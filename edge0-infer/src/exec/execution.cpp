@@ -393,9 +393,16 @@ Status Plan::submit() {
         if (!ranges_set_.count(bound.view)) return reject(invalid("Missing valid range"));
     for (const auto& state : graph_->states_) {
         const auto owner = state.second.owner.lock();
-        if (!owner || owner->allocation != state.second.allocation ||
-            state.second.allocation->backend != graph_->backend_ || !same_layout(*state.first, state.second.snapshot))
-            return reject(conflict("State storage replaced or released"));
+        const char* cause = !owner ? "owner released" :
+            owner->allocation != state.second.allocation ? "allocation replaced" :
+            state.second.allocation->backend != graph_->backend_ ? "backend changed" :
+            !same_layout(*state.first, state.second.snapshot) ? "tensor layout changed" : nullptr;
+        if (cause) {
+            const auto& t=state.second.snapshot;
+            return reject(conflict(std::string("State storage conflict: ")+cause+" name="+
+                (t.name[0]?t.name:"<unnamed>")+" shape="+std::to_string(t.ne[0])+"x"+
+                std::to_string(t.ne[1])+"x"+std::to_string(t.ne[2])+"x"+std::to_string(t.ne[3])));
+        }
         if (!owner->current()) return reject(conflict("State replica is stale"));
     }
     for (const auto& weight : graph_->weights_)

@@ -248,6 +248,7 @@ int main() {
         const auto current = budget.current(); state.reset(); CHECK(budget.current() == current);
         CHECK(!plan->set_inputs("x", values, sizeof(values)));
         auto replaced = plan->submit(); CHECK(replaced && replaced->category == ErrorCategory::conflict);
+        CHECK(replaced->message.find("owner released") != std::string::npos);
         CHECK(!plan->release_plan()); graph.reset();
     }
     CHECK(budget.current() == 0);
@@ -331,6 +332,7 @@ int main() {
         state->allocation = replacement->allocation;
         CHECK(check_plan_reuse(*plan, 1, {}).reason == "state_storage_changed");
         auto changed = plan->submit(); CHECK(changed && changed->category == ErrorCategory::conflict);
+        CHECK(changed->message.find("allocation replaced") != std::string::npos);
         state.reset(); replacement.reset();
         CHECK(budget.current() > 0); CHECK(!plan->release_plan());
         CHECK(graph->context() == nullptr && budget.current() == 0);

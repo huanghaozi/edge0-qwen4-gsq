@@ -17,7 +17,7 @@ build() {
     local src=$1 dir=$2
     shift 2
     cmake -S "$src" -B "$dir" -G Ninja "${args[@]}" "$@"
-    cmake --build "$dir" -j "${JOBS:-3}" --target edge0-infer edge0-matrix-bench moe_test_exec_rows moe_test_qwen4_mtp moe_test_edge0_35b_slots_config moe_test_model_slots_loading
+    cmake --build "$dir" -j "${JOBS:-3}" --target edge0-infer edge0-matrix-bench moe_test_exec_runtime moe_test_exec_rows moe_test_qwen4_mtp moe_test_edge0_35b_slots_config moe_test_model_slots_loading
 }
 package() {
     local dir=$1 name=edge0-gsq-linux-$2
@@ -41,7 +41,7 @@ package() {
     tar -czf "$dest/$name.tar.gz" -C "$work" "$name"
 }
 build "$root" "$work/base"
-ctest --test-dir "$work/base" -R '^(moe_test_exec_rows|moe_test_qwen4_mtp|moe_test_edge0_35b_slots_config|moe_test_model_slots_loading)$' --no-tests=error --output-on-failure
+ctest --test-dir "$work/base" -R '^(moe_test_exec_runtime|moe_test_exec_rows|moe_test_qwen4_mtp|moe_test_edge0_35b_slots_config|moe_test_model_slots_loading)$' --no-tests=error --output-on-failure
 "$work/base/bin/edge0-infer" info --verbose --probe
 python3 -S "$root/tools/assets/qwen4_gsq.py" --help
 package "$work/base" "$arch"

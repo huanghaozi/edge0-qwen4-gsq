@@ -110,6 +110,14 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
     result->model=model; result->allow_logits=r.retain_logits; result->completed.success=true;
     auto& activity=result->activity;
     activity.applicable=true;
+    int layer=-1;
+    const char* segment="inputs";
+    const auto split=model->numa ? int(model->numa->layout().split) : -1;
+    const auto diagnostic=[&](const std::string& reason) {
+        return std::string("Qwen4 slots ")+(r.phase==exec::Phase::decode?"decode":"prefill")+
+            " layer="+std::to_string(layer)+" segment="+segment+" pos="+std::to_string(r.step.e)+
+            " tokens="+std::to_string(r.step.n)+" split="+(split<0?"off":std::to_string(split))+": "+reason;
+    };
     try {
         const Qwen4Inputs in(model,r,kv,states);
         const auto& backend=in.backend;
@@ -165,6 +173,9 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
         Transfer residual,attended,input,inject,scores;
         std::vector<std::vector<int32_t>> traced;
         for(int l=0;l<40;++l) {
+            layer=l;
+            segment="attention+router";
+            const bool crossing=l==split;
             exec::NumaAllocation placement(model->numa,l);
             const auto pre="blk."+std::to_string(l)+".";
             std::vector<int32_t> actual(size_t(n)*8);
@@ -181,10 +192,10 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
                     x=ggml_get_rows(c,b.weight("token_embd.weight"),tokens);
                     x=ggml_repeat_4d(c,ggml_reshape_3d(c,x,2048,1,n),2048,4,n,1);
                 } else x=take(b.graph->bind_states(residual));
-                // The graph holds the incoming residual across the lane boundary.
-                // Reallocate all outgoing transfers locally, then reuse for this lane.
-                if(model->numa && l==int(model->numa->layout().split)) {
-                    residual.reset(); attended.reset(); input.reset(); inject.reset(); scores.reset();
+                // bind_states pins the allocation but only weakly references its owner.
+                // Release only the previous router outputs before computing new ones.
+                if(crossing) {
+                    attended.reset(); input.reset(); inject.reset(); scores.reset();
                 }
                 if(l==1) x=b.ple(x);
                 auto mix=b.hc_mix(x,pre+"hc_attn"); b.observe(mix.first,"attn_norm",l);
@@ -218,6 +229,10 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
                 if(in.decode && !r.route_trace.empty()) traced.push_back(actual);
                 check(plan->end_observation()); check(plan->release_plan());
             }
+            // The incoming residual is no longer in use. Allocate the next FFN's
+            // residual on the new lane, without copying or retaining the old buffer.
+            if(crossing) residual.reset();
+            segment="expert-load";
             const auto& pool=model->pools.at(l);
             weights::Prepared prepared;
             std::shared_ptr<weights::Storage> bank;
@@ -245,6 +260,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
                 activity.prefill+=prepared.activity;
             }
             for(auto& id:actual) id=int32_t(prepared.mapping.at(id));
+            segment="ffn";
             {
                 auto b=builder();
                 const char* names[]={"ffn_gate_exps.weight","ffn_up_exps.weight","ffn_down_exps.weight"};
@@ -276,6 +292,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
                 throw Error{ErrorCategory::invalid_argument,"Prefill block cancelled"};
             }
         }
+        segment="output";
         exec::NumaAllocation placement(model->numa,39);
         auto b=builder(); auto* c=b.c;
         auto* flat=b.observe(ggml_reshape_2d(c,take(b.graph->bind_states(residual)),8192,n),"h_nextn");
@@ -312,10 +329,10 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
     } catch(const Error& err) {
         finish_pending_weights(model,states,FinishReason::failure);
         if(r.progress) r.progress->activity=activity;
-        return err;
+        return Error{err.category,diagnostic(err.message)};
     } catch(const std::exception& err) {
         finish_pending_weights(model,states,FinishReason::failure);
         if(r.progress) r.progress->activity=activity;
-        return Error{ErrorCategory::incompatible,err.what()};
+        return Error{ErrorCategory::incompatible,diagnostic(err.what())};
     }
 }
