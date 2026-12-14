@@ -221,6 +221,11 @@ Result<std::shared_ptr<LoadedModel>> load(const LoadRequest& request, const Adap
     }
     const auto* mapping = std::getenv("EDGE0_MAP_EXPERTS");
     const bool map_experts = mapping && std::string_view(mapping) == "1" && adapter.value()->id() == "qwen4_gsq";
+    const auto* cold_mapping = std::getenv("EDGE0_MAP_COLD");
+    const bool map_cold = cold_mapping && std::string_view(cold_mapping) == "1" &&
+        adapter.value()->id() == "qwen4_gsq" && options.count("experts") && options.at("experts") == "slots" &&
+        !strict_numa && !resolved_stages.mixed() &&
+        ggml_backend_get_default_buffer_type(resolved_stages.prefill->handle()) == ggml_backend_cpu_buffer_type();
     if (map_experts && (strict_numa || resolved_stages.mixed() ||
         ggml_backend_get_default_buffer_type(resolved_stages.prefill->handle()) != ggml_backend_cpu_buffer_type()))
         return Error{ErrorCategory::unsupported, "Mapped experts require one CPU backend with numa_split=off"};
@@ -281,7 +286,7 @@ Result<std::shared_ptr<LoadedModel>> load(const LoadRequest& request, const Adap
         mapped_names.insert(expert.name);
     for (const auto& weight : declaration.value().resident) {
         // Embeddings touch only selected rows; the auxiliary block can remain cold during AR.
-        const bool cold = map_experts && (weight.name == "token_embd.weight" ||
+        const bool cold = (map_experts || map_cold) && (weight.name == "token_embd.weight" ||
             (weight.name.rfind("blk.40.", 0) == 0 && weight.source.bytes >= 65536));
         if (weight.role == "base" && (cold || mapped_names.count(weight.name))) {
             auto mapped = result->weights.map_resident(result->stages.prefill, weight.id, weight.source);

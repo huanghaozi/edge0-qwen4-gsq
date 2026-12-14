@@ -25,16 +25,17 @@ package() {
     mkdir -p "$pkg"/{bin,tools/assets,tests/fixtures/bench,licenses}
     cp "$dir/bin/"{edge0-infer,edge0-matrix-bench} "$pkg/bin/"
     cp "$dir/bin/moe_test_qwen4_fusion" "$pkg/bin/fusion-check"
+    if [[ -f $dir/neon-check ]]; then cp "$dir/neon-check" "$pkg/bin/"; fi
     if [[ -f $dir/dot-check ]]; then cp "$dir/dot-check" "$dir/policy-check" "$pkg/bin/"; fi
     cp "$root/tools/"{gsq.sh,gsq_env.sh,gsq_single_node.py,qwen4_bench.py,fetch_gsq.py} "$pkg/tools/"
     cp "$root/tools/assets/"{qwen4_gsq,asset_common,check_assets,format_gguf}.py "$pkg/tools/assets/"
     cp -R "$root/tools/validation" "$pkg/tools/"
     cp "$root/tests/fixtures/bench/library-report-prompt-head.txt" "$pkg/tests/fixtures/bench/"
     cp "$root/../"{README.md,LICENSE,NOTICE} "$pkg/"
-    cp "$root/"{n2.sh,N2.zh-CN.md} "$pkg/"
+    cp "$root/"{n2.sh,N2.zh-CN.md,tablet.sh,tablet.zh-CN.md} "$pkg/"
     cp "$root/third_party/GGML_LICENSE" "$root/src/app/text/LICENSE.llama.cpp" "$root/third_party/nlohmann-json/LICENSE.MIT" "$pkg/licenses/"
     cp "$root/third_party/cpp-httplib/LICENSE" "$pkg/licenses/httplib-LICENSE"
-    chmod 755 "$pkg/n2.sh" "$pkg/tools/gsq.sh" "$pkg/bin/"*
+    chmod 755 "$pkg/n2.sh" "$pkg/tablet.sh" "$pkg/tools/gsq.sh" "$pkg/bin/"*
     for f in "$pkg/bin/"*; do
         # Keep function names for offline perf report, without DWARF or build paths.
         if [[ $f == */edge0-infer ]]; then
@@ -47,6 +48,9 @@ package() {
     done
     git -C "$root" rev-parse HEAD > "$pkg/COMMIT"
     "$pkg/n2.sh" --dry-run
+    "$pkg/n2.sh" sync --dry-run
+    "$pkg/tablet.sh" --dry-run
+    python3 -B -S -m unittest discover -s "$pkg/tools/validation" -p 'test_tablet*.py' -q
     python3 -B -S -m unittest discover -s "$pkg/tools/validation" -p 'test_n2*.py' -q
     python3 -B -S -m unittest discover -s "$pkg/tools/validation" -p 'test_fusion*.py' -q
     tar -czf "$dest/$name.tar.gz" -C "$work" "$name"
@@ -54,14 +58,32 @@ package() {
 mkdir "$work/src"
 cp -R "$root"/{cmake,src,tools,third_party,include,tests,examples,CMakeLists.txt} "$work/src/"
 patch --batch -d "$work/src" -p1 < "$root/tools/gsq-profile.patch"
-build "$work/src" "$work/base" -DCMAKE_C_FLAGS="-DGGML_GSQ_PROFILE=1 $(if [[ $arch == x86_64 ]]; then echo -march=x86-64-v3; fi)"
+base_flags='-DGGML_GSQ_PROFILE=1'
+if [[ $arch == aarch64 ]]; then
+    ggml="$work/src/third_party/ggml"
+    arm="$ggml/src/ggml-cpu/arch/arm"
+    patch --batch -d "$work/src" -p1 < "$root/tools/gsq-n2.patch"
+    cp "$arm/quants.c" "$work/quants.n2"
+    cp "$root/tools/gsq-neon.h" "$arm/"
+    printf '\n#ifdef GGML_GSQ_NEON\n#include "gsq-neon.h"\n#endif\n' >> "$arm/quants.c"
+    base_flags+=' -DGGML_GSQ_NEON=1'
+else
+    base_flags+=' -march=x86-64-v3'
+fi
+build "$work/src" "$work/base" "-DCMAKE_C_FLAGS=$base_flags"
+if [[ $arch == aarch64 ]]; then
+    "${CC:-cc}" -O3 -march=armv8.2-a+dotprod+fp16 -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -I"$ggml/include" -I"$ggml/src" -I"$ggml/src/ggml-cpu" "$root/tools/gsq_neon_check.c" -lm -o "$work/base/neon-check"
+    "$work/base/neon-check"
+fi
 ctest --test-dir "$work/base" -R '^(moe_test_platform|moe_test_exec_runtime|moe_test_exec_rows|moe_test_qwen4_mtp|moe_test_qwen4_fusion|moe_test_edge0_35b_slots_config|moe_test_model_slots_loading|moe_test_exec_budget|moe_test_weights_read_batch|moe_test_edge0_35b_estimate)$' --no-tests=error --output-on-failure
 ctest --test-dir "$work/base" -R '^moe_test_edge0_35b_slots_config$' --repeat until-fail:5 --no-tests=error --output-on-failure
 "$work/base/bin/edge0-infer" info --verbose --probe
 python3 -S "$root/tools/assets/qwen4_gsq.py" --help
 package "$work/base" "$arch"
 if [[ $arch == aarch64 ]]; then
-    for name in gsq-n2 gsq-pair; do patch --batch -d "$work/src" -p1 < "$root/tools/$name.patch"; done
+    cp "$work/quants.n2" "$arm/quants.c"
+    patch --batch -d "$work/src" -p1 < "$root/tools/gsq-pair.patch"
     ggml="$work/src/third_party/ggml"
     cp "$root/tools/"{gsq-sve,gsq-pair}.h "$ggml/src/ggml-cpu/arch/arm/"
     flags='-mcpu=neoverse-n2 -DGGML_GSQ_PAIR=3 -DGGML_GSQ_N2=1 -DGGML_GSQ_IQ3_ONLY=1 -DGGML_GSQ_PROFILE=1'

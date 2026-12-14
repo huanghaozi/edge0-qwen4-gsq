@@ -1,18 +1,225 @@
 --- a/third_party/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/third_party/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -480,3 +480,9 @@
+@@ -478,6 +478,46 @@
+ #endif
+
 +#ifndef GGML_GSQ_PROFILE
 +#define GGML_GSQ_PROFILE 0
++#endif
++#if GGML_GSQ_PROFILE
++#include <linux/futex.h>
++#include <errno.h>
++#include <sched.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#include <limits.h>
++
++#if defined(GGML_GSQ_NEON)
++extern void gsq_iq3_neon(int, float *, size_t, const void *, size_t, const void *, size_t, int);
++extern void gsq_q5_neon(int, float *, size_t, const void *, size_t, const void *, size_t, int);
++#endif
++static int gsq_mode;
++struct gsq_sync {
++    uint64_t calls, parks, wait_wall, wait_cpu, graph_cpu, direct, saved, matvec;
++};
++static _Thread_local struct gsq_sync gsq_local;
++static struct gsq_sync gsq_all[3];
++
++static uint64_t gsq_thread_cpu(void) {
++    struct timespec t;
++    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
++    return (uint64_t)t.tv_sec*1000000000 + t.tv_nsec;
++}
++static inline uint64_t gsq_now(void);
++static bool gsq_on(const char * key) {
++    const char * value = getenv(key);
++    return value && !strcmp(value, "1");
++}
 +#endif
  // Threadpool def
  struct ggml_threadpool {
 +#if GGML_GSQ_PROFILE
 +    struct gsq_sample * samples;
++    int gsq_spins;
++    bool gsq_fast_id, gsq_small_ops, gsq_decode, gsq_matvec, gsq_neon;
++    int gsq_leader;
++    atomic_int gsq_sleepers;
 +#endif
      ggml_mutex_t mutex;       // mutex for cond.var
-@@ -3107,3 +3113,98 @@
+     ggml_cond_t  cond;        // cond.var for waiting for new work
+@@ -594,8 +634,38 @@
+         // exit barrier (full seq-cst fence)
+         atomic_fetch_add_explicit(&tp->n_barrier_passed, 1, memory_order_seq_cst);
++#if GGML_GSQ_PROFILE
++        if (tp->gsq_spins && atomic_load_explicit(&tp->gsq_sleepers, memory_order_seq_cst)) {
++            syscall(SYS_futex, &tp->n_barrier_passed, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
++        }
++#endif
+         return;
+     }
+
+-    // wait for other threads
++#if GGML_GSQ_PROFILE
++    const bool trace = gsq_mode == 3;
++    const uint64_t cpu0 = trace ? gsq_thread_cpu() : 0;
++    const uint64_t wall0 = trace ? gsq_now() : 0;
++    if (tp->gsq_spins) {
++        int spins = tp->gsq_spins;
++        while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
++            if (--spins > 0) {
++                ggml_thread_cpu_relax();
++                continue;
++            }
++            // Publish before rechecking the generation. Either the last arrival
++            // observes sleepers, or we see the changed generation. FUTEX_WAIT
++            // also checks the generation atomically with entering the queue.
++            atomic_fetch_add_explicit(&tp->gsq_sleepers, 1, memory_order_seq_cst);
++            while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_seq_cst) == n_passed) {
++                if (trace) ++gsq_local.parks;
++                if (syscall(SYS_futex, &tp->n_barrier_passed, FUTEX_WAIT_PRIVATE, n_passed, NULL, NULL, 0) < 0
++                        && errno != EINTR && errno != EAGAIN) break;
++            }
++            atomic_fetch_sub_explicit(&tp->gsq_sleepers, 1, memory_order_relaxed);
++            break;
++        }
++    }
++#endif
++    // wait for other threads (also the fallback if futex is unavailable)
+     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
+         ggml_thread_cpu_relax();
+@@ -609,4 +679,11 @@
+     atomic_thread_fence(memory_order_seq_cst);
+     #endif
++#if GGML_GSQ_PROFILE
++    if (trace) {
++        ++gsq_local.calls;
++        gsq_local.wait_wall += gsq_now() - wall0;
++        gsq_local.wait_cpu += gsq_thread_cpu() - cpu0;
++    }
++#endif
+ #endif
  }
- 
+@@ -1180,5 +1257,11 @@
+     const bool src1_cont = ggml_is_contiguous(src1);
+
+-    ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
++    ggml_vec_dot_t vec_dot = type_traits_cpu[type].vec_dot;
++#if GGML_GSQ_PROFILE && defined(GGML_GSQ_NEON)
++    if (params->threadpool->gsq_neon && params->threadpool->gsq_decode && !params->use_ref &&
++        type == GGML_TYPE_Q5_K && ne11 == 1 && ne12 == 1 && ne13 == 1 && num_rows_per_vec_dot == 1) {
++        vec_dot = gsq_q5_neon;
++    }
++#endif
+     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+
+@@ -1253,4 +1336,31 @@
+ }
+
++#if GGML_GSQ_PROFILE
++// Short GEMV with one right-hand column. Replicate the small activation
++// conversion to remove the shared scratch barrier. Large heads still use
++// dynamic chunk scheduling to balance heterogeneous cores.
++static void gsq_matvec(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
++    const struct ggml_tensor * w = dst->src[0], * x = dst->src[1];
++    const int k = w->ne[0], m = w->ne[1];
++    const int first = m*params->ith/params->nth, stop = m*(params->ith+1)/params->nth;
++    const enum ggml_type qtype = type_traits_cpu[w->type].vec_dot_type;
++    ggml_vec_dot_t dot = type_traits_cpu[w->type].vec_dot;
++#if defined(GGML_GSQ_NEON)
++    if (params->threadpool->gsq_neon && w->type == GGML_TYPE_Q5_K) dot = gsq_q5_neon;
++#endif
++    _Alignas(64) unsigned char q[10240];
++    const void * input = x->data;
++    if (qtype != GGML_TYPE_F32) {
++        GGML_ASSERT(ggml_row_size(qtype, k) <= sizeof(q));
++        type_traits_cpu[qtype].from_float(x->data, q, k);
++        input = q;
++    }
++    for (int r = first; r < stop; ++r) {
++        dot(k, (float *)dst->data + r, 0, (const char *)w->data + r*w->nb[1], 0, input, 0, 1);
++    }
++    if (gsq_mode == 3 && !params->ith) ++gsq_local.matvec;
++}
++#endif
++
+ void ggml_compute_forward_mul_mat(
+         const struct ggml_compute_params * params,
+@@ -1290,4 +1400,14 @@
+     GGML_ASSERT(nb2 <= nb3);
+
++#if GGML_GSQ_PROFILE
++    if (params->threadpool->gsq_matvec && params->threadpool->gsq_decode && !params->use_ref &&
++        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++        ne02 == 1 && ne03 == 1 && ne11 == 1 && ne12 == 1 && ne13 == 1 &&
++        ne10 == ne00 && ne00 <= 8192 && ne01 <= 16384 && ne01 >= 64 &&
++        (vec_dot_type == GGML_TYPE_Q8_K || vec_dot_type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F32)) {
++        gsq_matvec(params, dst);
++        return;
++    }
++#endif
+     // nb01 >= nb00 - src0 is not transposed
+     //   compute by src0 rows
+@@ -1548,4 +1668,40 @@
+ }
+
++#if GGML_GSQ_PROFILE
++// Single-token top-8. Each worker owns a contiguous stripe of (route, row).
++// Quantize at most once per input in the stripe, keeping ggml's native dot
++// and reduction order. No route bucketing, shared scratch or inner barrier.
++static void gsq_decode_id(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
++    const struct ggml_tensor * w = dst->src[0], * x = dst->src[1], * ids = dst->src[2];
++    const int k = w->ne[0], m = w->ne[1], total = 8*m;
++    const int first = total*params->ith/params->nth, stop = total*(params->ith+1)/params->nth;
++    ggml_vec_dot_t dot = type_traits_cpu[w->type].vec_dot;
++#if defined(GGML_GSQ_NEON)
++    if (params->threadpool->gsq_neon && w->type == GGML_TYPE_IQ3_S) dot = gsq_iq3_neon;
++#endif
++    const ggml_from_float_t quant = type_traits_cpu[GGML_TYPE_Q8_K].from_float;
++    _Alignas(64) unsigned char q[4096];
++    GGML_ASSERT(ggml_row_size(GGML_TYPE_Q8_K, k) <= sizeof(q));
++    int previous = -1;
++    for (int i = first; i < stop;) {
++        const int j = i/m, col = j % x->ne[1];
++        const int expert = ((const int32_t *) ids->data)[j];
++        GGML_ASSERT(expert >= 0 && expert < w->ne[2]);
++        if (col != previous) {
++            quant((const float *)((const char *)x->data + col*x->nb[1]), q, k);
++            previous = col;
++        }
++        const char * base = (const char *)w->data + expert*w->nb[2];
++        float * out = (float *)((char *)dst->data + j*dst->nb[1]);
++        const int end = MIN(stop, (j+1)*m);
++        for (; i < end; ++i) {
++            const int r = i - j*m;
++            dot(k, out+r, 0, base+r*w->nb[1], 0, q, 0, 1);
++        }
++    }
++    if (gsq_mode == 3 && !params->ith) ++gsq_local.direct;
++}
++#endif
++
+ static void ggml_compute_forward_mul_mat_id(
+         const struct ggml_compute_params * params,
+@@ -1581,4 +1737,16 @@
+     const int n_ids = ids->ne[0]; // n_expert_used
+     const int n_as  = ne02;       // n_expert
++
++#if GGML_GSQ_PROFILE
++    if (params->threadpool->gsq_fast_id && params->threadpool->gsq_decode && !params->use_ref &&
++        n_ids == 8 && ggml_nelements(ids) == 8 && ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) &&
++        src1_cont && src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_Q8_K &&
++        ne03 == 1 && ne12 == 1 && ne13 == 1 && ne10 == ne00 && (ne11 == 1 || ne11 == 8) &&
++        ne0 == ne01 && ne1 == 8 && ne2 == 1 && ne3 == 1 && dst->type == GGML_TYPE_F32 &&
++        ((ne00 == 2048 && ne01 == 512) || (ne00 == 512 && ne01 == 2048))) {
++        gsq_decode_id(params, dst);
++        return;
++    }
++#endif
+
+     void * wdata_cur = params->wdata;
+@@ -3107,4 +3275,130 @@
+ }
+
 +#if GGML_GSQ_PROFILE
 +// EDGE0_GSQ_PROFILE=1: leader only; 2: also collect per-dispatch worker durations.
 +// Rows belong to individual workers. Only the leader writes past the final barrier.
@@ -23,9 +230,8 @@
 +struct gsq_sum {
 +    uint64_t calls, compute, wait, mean, peak;
 +};
-+static int gsq_mode;
 +static pthread_mutex_t gsq_lock = PTHREAD_MUTEX_INITIALIZER;
-+static struct gsq_sum gsq_totals[3][GGML_OP_COUNT + 3];
++static struct gsq_sum gsq_totals[3][GGML_OP_COUNT + 4];
 +
 +static inline uint64_t gsq_now(void) {
 +    struct timespec ts;
@@ -37,14 +243,20 @@
 +    static const char * phases[] = { "unknown", "decode", "prefill" };
 +    pthread_mutex_lock(&gsq_lock);
 +    for (int p = 0; p < 3; ++p) {
-+        for (int op = 1; op <= GGML_OP_COUNT + 2; ++op) {
++        if (gsq_mode == 3 && gsq_all[p].graph_cpu) {
++            const struct gsq_sync a = gsq_all[p];
++            fprintf(stderr, "gsq-sync phase=%s worker_cpu_ms=%.6f barrier_cpu_ms=%.6f barrier_wall_ms=%.6f"
++                    " waits=%" PRIu64 " parks=%" PRIu64 " fast_id=%" PRIu64 " matvec=%" PRIu64 " saved=%" PRIu64 "\n",
++                    phases[p], a.graph_cpu*1e-6, a.wait_cpu*1e-6, a.wait_wall*1e-6, a.calls, a.parks, a.direct, a.matvec, a.saved);
++        }
++        for (int op = 1; op <= GGML_OP_COUNT + 3; ++op) {
 +            const struct gsq_sum s = gsq_totals[p][op];
 +            if (!s.calls) continue;
 +            fprintf(stderr, "gsq-profile phase=%s op=%s calls=%" PRIu64 " wall_ms=%.6f leader_ms=%.6f wait_ms=%.6f",
-+                    phases[p], op == GGML_OP_COUNT + 2 ? "EXPERT_PAIR" : op == GGML_OP_COUNT + 1 ? "QWEN4_FUSION" :
++                    phases[p], op == GGML_OP_COUNT + 3 ? "SMALL_CHAIN" : op == GGML_OP_COUNT + 2 ? "EXPERT_PAIR" : op == GGML_OP_COUNT + 1 ? "QWEN4_FUSION" :
 +                    op == GGML_OP_COUNT ? "RMS_NORM+MUL" : ggml_op_name((enum ggml_op) op),
 +                    s.calls, (s.compute + s.wait)*1e-6, s.compute*1e-6, s.wait*1e-6);
-+            if (gsq_mode == 2) {
++            if (gsq_mode >= 2) {
 +                fprintf(stderr, " worker_mean_ms=%.6f worker_max_ms=%.6f", s.mean*1e-6, s.peak*1e-6);
 +            }
 +            fputc('\n', stderr);
@@ -78,6 +290,32 @@
 +    return fallback;
 +}
 +
++// Whitelist only ops with no internal worker barrier. Preserve RMS+MUL
++// fusion by keeping a candidate together or stopping before RMS.
++static int gsq_chain_end(const struct ggml_cgraph * graph, int start) {
++    int last = start;
++    for (int i = start; i < graph->n_nodes; ++i) {
++        const struct ggml_tensor * t = graph->nodes[i];
++        if (ggml_op_is_empty(t->op) || !(t->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
++        if (ggml_nelements(t) > 8192) break;
++        switch (t->op) {
++            case GGML_OP_RMS_NORM:
++                if (i+1 < graph->n_nodes && graph->nodes[i+1]->op == GGML_OP_MUL &&
++                    (!(graph->nodes[i+1]->flags & GGML_TENSOR_FLAG_COMPUTE) ||
++                      ggml_nelements(graph->nodes[i+1]) > 8192)) return last;
++                break;
++            case GGML_OP_ADD: case GGML_OP_MUL: case GGML_OP_SUB: case GGML_OP_DIV:
++            case GGML_OP_SCALE: case GGML_OP_UNARY: case GGML_OP_GLU: case GGML_OP_CPY:
++            case GGML_OP_CONT: case GGML_OP_DUP: case GGML_OP_GET_ROWS: case GGML_OP_REPEAT:
++            case GGML_OP_CONCAT: case GGML_OP_ARGSORT: case GGML_OP_SUM_ROWS:
++                break;
++            default: return last;
++        }
++        last = i;
++    }
++    return last;
++}
++
 +static void gsq_collect(struct ggml_threadpool * tp, int nth) {
 +    const int phase = gsq_phase(tp->cgraph);
 +    const int n = tp->cgraph->n_nodes;
@@ -91,7 +329,7 @@
 +        ++s->calls;
 +        s->compute += sample.compute;
 +        s->wait += sample.wait;
-+        if (gsq_mode == 2) {
++        if (gsq_mode >= 2) {
 +            uint64_t sum = 0, peak = 0;
 +            for (int j = 0; j < nth; ++j) {
 +                const uint64_t d = tp->samples[(size_t) j*n + i].compute;
@@ -109,44 +347,77 @@
 +#endif
 +
  static thread_ret_t ggml_graph_compute_thread(void * data) {
-@@ -3135,3 +3236,10 @@
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+@@ -3135,4 +3429,15 @@
  #endif
- 
+
 +#if GGML_GSQ_PROFILE
-+    struct gsq_sample * row = tp->samples && (gsq_mode == 2 || !state->ith)
++    const bool chains = tp->gsq_decode && tp->gsq_small_ops && !cplan->abort_callback && !cplan->use_ref;
++    const int phase = gsq_mode == 3 ? gsq_phase(cgraph) : -1;
++    if (phase >= 0) gsq_local = (struct gsq_sync){0};
++    const uint64_t begin_cpu = phase >= 0 ? gsq_thread_cpu() : 0;
++    struct gsq_sample * row = tp->samples && (gsq_mode >= 2 || !state->ith)
 +        ? tp->samples + (size_t) state->ith*cgraph->n_nodes : NULL;
 +    struct gsq_sample * last = NULL;
 +    uint64_t end = 0;
 +#endif
 +
      for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
-@@ -3147,5 +3255,9 @@
+         struct ggml_tensor * node = cgraph->nodes[node_n];
+@@ -3147,12 +3452,44 @@
          }
- 
+
 +#if GGML_GSQ_PROFILE
 +        const int index = node_n;
 +        const uint64_t start = row ? gsq_now() : 0;
 +#endif
          // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
          // Try fused ops, fall back to normal compute
-         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
-@@ -3156,3 +3268,13 @@
-         }
+-        const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+-        if (n_fused > 0) {
+-            node_n += n_fused;
+-        } else {
+-            ggml_compute_forward(&params, node);
+-        }
++        int n_fused = 0;
++#if GGML_GSQ_PROFILE
++        const int stop = chains ? gsq_chain_end(cgraph, node_n) : node_n;
++        if (stop > node_n) {
++            if (!state->ith) {
++                struct ggml_compute_params one = params;
++                one.nth = 1;
++                for (int i = node_n; i <= stop; ++i) {
++                    struct ggml_tensor * t = cgraph->nodes[i];
++                    if (ggml_op_is_empty(t->op) || !(t->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
++                    const int fused = ggml_cpu_try_fuse_ops(cgraph, i, &one, cplan);
++                    if (fused) i += fused;
++                    else ggml_compute_forward(&one, t);
++                    if (phase >= 0 && i < stop) ++gsq_local.saved;
++                }
++            }
++            node_n = stop;
++        } else
++#endif
++        {
++            n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
++            if (n_fused > 0) node_n += n_fused;
++            else ggml_compute_forward(&params, node);
++        }
 +#if GGML_GSQ_PROFILE
 +        if (row) {
 +            end = gsq_now();
 +            row[index].compute = end - start;
 +            if (!state->ith) {
 +                last = &row[index];
-+                last->op = n_fused ? GGML_OP_COUNT : node->op;
++                last->op = stop > index ? GGML_OP_COUNT + 3 : n_fused ? GGML_OP_COUNT : node->op;
 +            }
 +        }
 +#endif
- 
+
          if (state->ith == 0 && cplan->abort_callback &&
-@@ -3162,6 +3284,15 @@
+@@ -3162,6 +3499,15 @@
          }
- 
+
 +#if GGML_GSQ_PROFILE
 +        if (last && cplan->abort_callback) end = gsq_now();
 +#endif
@@ -160,42 +431,135 @@
 +#endif
          }
      }
-@@ -3175,3 +3306,6 @@
+@@ -3174,4 +3520,21 @@
+
      ggml_barrier(state->threadpool);
 +#if GGML_GSQ_PROFILE
 +    if (last) last->wait = gsq_now() - end;
++    if (phase >= 0) {
++        const uint64_t elapsed = gsq_thread_cpu() - begin_cpu;
++        pthread_mutex_lock(&gsq_lock);
++        struct gsq_sync * a = &gsq_all[phase];
++        a->graph_cpu += elapsed;
++        a->wait_wall += gsq_local.wait_wall;
++        a->wait_cpu += gsq_local.wait_cpu;
++        a->calls += gsq_local.calls;
++        a->parks += gsq_local.parks;
++        a->direct += gsq_local.direct;
++        a->matvec += gsq_local.matvec;
++        a->saved += gsq_local.saved;
++        pthread_mutex_unlock(&gsq_lock);
++    }
 +#endif
- 
+
  #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
-@@ -3425,4 +3559,12 @@
-     }
- 
+@@ -3333,4 +3696,15 @@
+         threadpool->n_barrier        = 0;
+         threadpool->n_barrier_passed = 0;
 +#if GGML_GSQ_PROFILE
++        const char * spin = getenv("EDGE0_GSQ_WAIT");
++        long limit = spin ? strtol(spin, NULL, 10) : 0;
++        threadpool->gsq_spins = limit > 0 && limit <= 1000000 ? (int) limit : 0;
++        threadpool->gsq_sleepers = 0;
++        threadpool->gsq_fast_id = gsq_on("EDGE0_GSQ_FAST_ID");
++        threadpool->gsq_matvec = gsq_on("EDGE0_GSQ_MATVEC");
++        threadpool->gsq_neon = gsq_on("EDGE0_GSQ_NEON");
++        threadpool->gsq_leader = -1;
++        threadpool->gsq_small_ops = gsq_on("EDGE0_GSQ_SMALL_OPS");
++#endif
+         threadpool->current_chunk    = 0;
+         threadpool->stop             = false;
+@@ -3372,5 +3746,25 @@
+     int32_t cpumask_iter = 0;
+
++#if GGML_GSQ_PROFILE
++    // Only for a process intentionally restricted to exactly one CPU per
++    // worker. Preserve caller affinity outside the graph for loader threads.
++    bool local_mask[GGML_MAX_N_THREADS] = {0};
++    cpu_set_t available;
++    if (gsq_on("EDGE0_GSQ_PIN") && !tpp->strict_cpu && !ggml_thread_cpumask_is_valid(tpp->cpumask) &&
++        tpp->n_threads > 1 && !sched_getaffinity(0, sizeof(available), &available) &&
++        CPU_COUNT(&available) == tpp->n_threads) {
++        int count = 0, highest = -1;
++        for (int c = 0; c < MIN(CPU_SETSIZE, GGML_MAX_N_THREADS); ++c) {
++            if (CPU_ISSET(c, &available)) { local_mask[c] = true; ++count; highest = c; }
++        }
++        if (count == tpp->n_threads) threadpool->gsq_leader = highest;
++    }
++#endif
+     for (int j = 1; j < tpp->n_threads; j++) {
++#if GGML_GSQ_PROFILE
++        if (threadpool->gsq_leader >= 0) {
++            ggml_thread_cpumask_next(local_mask, workers[j].cpumask, true, &cpumask_iter);
++        } else
++#endif
+         ggml_thread_cpumask_next(tpp->cpumask, workers[j].cpumask, tpp->strict_cpu, &cpumask_iter);
+
+@@ -3425,4 +3819,21 @@
+     }
+
++#if GGML_GSQ_PROFILE
++    threadpool->gsq_decode = false;
++    if (threadpool->gsq_small_ops || threadpool->gsq_fast_id || threadpool->gsq_matvec || threadpool->gsq_neon) {
++        for (int i = 0; i < cgraph->n_nodes; ++i) {
++            if (!strcmp(cgraph->nodes[i]->name, "gsq.decode")) {
++                threadpool->gsq_decode = true;
++                break;
++            }
++        }
++    }
 +    threadpool->samples = NULL;
 +    if (gsq_mode && cgraph->n_nodes) {
-+        const size_t rows = gsq_mode == 2 ? n_threads : 1;
++        const size_t rows = gsq_mode >= 2 ? n_threads : 1;
 +        threadpool->samples = calloc(rows*cgraph->n_nodes, sizeof(struct gsq_sample));
 +        if (!threadpool->samples) fprintf(stderr, "gsq-profile: allocation failed, graph omitted\n");
 +    }
 +#endif
  #ifdef GGML_USE_OPENMP
      if (n_threads > 1) {
-@@ -3464,3 +3606,6 @@
+@@ -3455,4 +3866,15 @@
+     }
+
++#if GGML_GSQ_PROFILE
++    cpu_set_t original;
++    bool restore = false;
++    if (threadpool->gsq_leader >= 0 && !sched_getaffinity(0, sizeof(original), &original) &&
++        CPU_ISSET(threadpool->gsq_leader, &original)) {
++        cpu_set_t leader;
++        CPU_ZERO(&leader);
++        CPU_SET(threadpool->gsq_leader, &leader);
++        restore = sched_setaffinity(0, sizeof(leader), &leader) == 0;
++    }
++#endif
+     // Kick all threads to start the new graph
+     ggml_graph_compute_kickoff(threadpool, n_threads);
+@@ -3460,8 +3882,16 @@
+     // This is a work thread too
+     ggml_graph_compute_thread(&threadpool->workers[0]);
++#if GGML_GSQ_PROFILE
++    if (restore && sched_setaffinity(0, sizeof(original), &original)) {
++        GGML_LOG_WARN("gsq: cannot restore graph caller affinity\n");
++    }
++#endif
+ #endif
+
      // don't leave affinity set on the main thread
      clear_numa_thread_affinity();
 +#if GGML_GSQ_PROFILE
 +    if (threadpool->samples) gsq_collect(threadpool, n_threads);
 +#endif
- 
-@@ -3938,3 +4083,11 @@
+
+     enum ggml_status ret = threadpool->ec;
+@@ -3937,4 +4367,12 @@
+             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
          }
 +#if GGML_GSQ_PROFILE
 +        {
 +            const char * mode = getenv("EDGE0_GSQ_PROFILE");
-+            if (mode && (!strcmp(mode, "1") || !strcmp(mode, "2")) && !atexit(gsq_dump)) {
++            if (mode && (!strcmp(mode, "1") || !strcmp(mode, "2") || !strcmp(mode, "3")) && !atexit(gsq_dump)) {
 +                gsq_mode = mode[0] - '0';
 +            }
 +        }
 +#endif
- 
+
          is_first_call = false;

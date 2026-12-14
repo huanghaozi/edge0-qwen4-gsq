@@ -1,0 +1,67 @@
+// Standalone ARMv8.2-A DOTPROD check, no SVE or I8MM required.
+#include <time.h>
+#include "ggml-cpu/arch/arm/quants.c"
+#include "gsq-neon.h"
+
+typedef void (*dot_fn)(int,float*,size_t,const void*,size_t,const void*,size_t,int);
+static uint32_t seed = 12345;
+static unsigned next8(void) { seed = 1664525u*seed + 1013904223u; return seed >> 24; }
+
+static double timing(dot_fn fn, int loops, int k, const uint8_t * x, size_t stride, const block_q8_K * y) {
+    volatile float sink = 0;
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int j = 0; j < loops; ++j) for (int r = 0; r < 512; ++r) {
+        float v;
+        fn(k, &v, 0, x+r*stride, 0, y, 0, 1);
+        sink += v;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    return ((b.tv_sec-a.tv_sec)*1e9 + b.tv_nsec-a.tv_nsec)/(512.*loops);
+}
+
+int main(int argc, char ** argv) {
+    const int loops = argc > 1 ? atoi(argv[1]) : 0;
+    if (loops < 0 || loops > 10000) return 2;
+    for (int iq = 0; iq <= 1; ++iq) for (int nb = 2; nb <= 16; nb *= 2) {
+        dot_fn old = iq ? ggml_vec_dot_iq3_s_q8_K : ggml_vec_dot_q5_K_q8_K;
+        dot_fn opt = iq ? gsq_iq3_neon : gsq_q5_neon;
+        const size_t bytes = iq ? sizeof(block_iq3_s) : sizeof(block_q5_K);
+        const size_t stride = bytes*nb;
+        block_q8_K y[16] = {0};
+        uint8_t * data = malloc(512*stride);
+        if (!data) return 3;
+        for (int r = 0; r < 512; ++r) {
+            uint8_t * x = data+r*stride;
+            for (size_t j = 0; j < stride; ++j) x[j] = next8();
+            for (int i = 0; i < nb; ++i) {
+                uint16_t d = 0x2600 + 7*next8();
+                memcpy(x+i*bytes, &d, 2);
+                if (!iq) memcpy(x+i*bytes+2, &d, 2);
+                y[i].d = (1+next8())*0.00001f;
+                for (int j = 0; j < 16; ++j) {
+                    int s = 0;
+                    for (int k = 0; k < 16; ++k) s += (y[i].qs[16*j+k] = (int8_t)next8());
+                    y[i].bsums[j] = s;
+                }
+            }
+            float a, b;
+            old(256*nb, &a, 0, x, 0, y, 0, 1);
+            opt(256*nb, &b, 0, x, 0, y, 0, 1);
+            if (!isfinite(a) || memcmp(&a, &b, sizeof(a))) {
+                fprintf(stderr, "mismatch iq=%d k=%d row=%d %a %a\n", iq, 256*nb, r, a, b);
+                return 1;
+            }
+        }
+        if (loops) {
+            double a = timing(old, loops, nb*256, data, stride, y);
+            double b = timing(opt, loops, nb*256, data, stride, y);
+            b += timing(opt, loops, nb*256, data, stride, y);
+            a += timing(old, loops, nb*256, data, stride, y);
+            printf("%s k=%d stock_ns=%.1f candidate_ns=%.1f ratio=%.3f\n", iq?"IQ3_S":"Q5_K", nb*256, a/2, b/2, a/b);
+        }
+        free(data);
+    }
+    puts("NEON: 4096 rows passed");
+    return 0;
+}

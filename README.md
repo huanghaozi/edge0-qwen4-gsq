@@ -4,9 +4,15 @@
 
 [编译好的 Linux 发行包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases) · [可选预测头](https://huggingface.co/huanghaozi/edge0-qwen4-gsq-prerouter) · [上游主模型](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [配置参考](edge0-infer/docs/configuration.md)
 
+## v0.3.8 先测平板单会话
+
+当前优先目标为平板单会话 10 tok/s，之后再评估双 N2 的 20 tok/s。尚未达标。使用 [通用 aarch64 发行包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/download/v0.3.8/edge0-gsq-linux-aarch64.tar.gz)，在已有 Debian 等 Linux 环境中执行 `bash tablet.sh`。模型默认位于 `/storage/models/gsq`，可以传 `--model`。使用 `bash tablet.sh bench` 做三轮正式长测，`bash tablet.sh run` 直接用优化配置推理。详见[平板中文指南](edge0-infer/tablet.zh-CN.md)。
+
 ## 已经有模型，直接测试双 NUMA
 
-**v0.3.7 建议先执行 `bash n2.sh parallel`**。只用一条命令就能对比 16 线程、32 槽原图，绑核与传输复用，8 线程，精确融合，词表切分，以及同一层的专家 gate 和 up 跨节点并行。看报告中的 `head8` 和 `experts8` 可单独判断专家投影并行的收益。完整长测用 `bash n2.sh fusion --dual`，自动先做上述一致性检查。
+优先用 **`bash n2.sh sync`** 对照原图、精确融合和新的单 token 路径。它按线程记录图内屏障等待消耗的 CPU 时间。层间切分按顺序执行，单条普通自回归请求需要先采出下一枚 token 才能开始它的前层。要看同一层内的并行收益，运行下面的 parallel 对照。
+
+`bash n2.sh parallel` 对比 16 线程、32 槽原图，绑核与传输复用，8 线程，精确融合，词表切分，以及同一层的专家 gate 和 up 跨节点并行。看报告中的 `head8` 和 `experts8` 可单独判断专家投影并行的收益。完整长测用 `bash n2.sh fusion --dual`，自动先做上述一致性检查。
 
 从 [GitHub Release](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/latest) 下载并解压 N2 包，在解压目录里运行 **`bash n2.sh`**。默认读取 `/storage/models/gsq`，要求 `/storage/tmp` 可写。脚本串行完成内核检查、矩阵扫描、中文推理、算子分析、TP 及线程对照、可用的 Linux perf 采样和融合一致性与速度验证。只跑原来四组用 `bash n2.sh cases`。每次运行都会打印本轮中文报告和本地统计包路径。
 

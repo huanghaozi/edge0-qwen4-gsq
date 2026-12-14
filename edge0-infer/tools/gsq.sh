@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
+if [[ ${1:-} == tablet ]]; then
+    shift
+    exec python3 -X utf8 -B "$here/validation/tablet.py" "$@"
+fi
 if [[ ${1:-} == n2 ]]; then
     shift
     for arg in "$@"; do
