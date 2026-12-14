@@ -15,7 +15,7 @@ grep -E '^(Cpus|Mems)_allowed_list:' /proc/self/status | tee "$out/topology.txt"
 mkdir "$out/src"
 cp -R "$root"/{cmake,src,tools,third_party,include,tests,examples,CMakeLists.txt} "$out/src/"
 root="$out/src"
-for name in gsq-n2 gsq-pair; do
+for name in gsq-profile gsq-n2 gsq-pair; do
     if command -v patch >/dev/null; then
         patch --batch -d "$root" -p1 < "$root/tools/$name.patch"
     else
@@ -28,7 +28,7 @@ cp "$root/tools/gsq-pair.h" "$ggml/src/ggml-cpu/arch/arm/"
 cc -O3 -mcpu=neoverse-n2 -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -I"$ggml/include" -I"$ggml/src" -I"$ggml/src/ggml-cpu" "$root/tools/gsq_kernel_check.c" -lm -o "$out/dot-check"
 "$out/dot-check" 500 | tee "$out/kernel.txt"
-cflags=-mtune=neoverse-n2
+cflags='-mtune=neoverse-n2 -DGGML_GSQ_PROFILE=1'
 if [[ ${GSQ_PAIR_STATS:-0} == 1 ]]; then cflags+=' -DGGML_GSQ_PAIR_STATS=1'; fi
 GSQ_PAIR=${GSQ_PAIR:-3}
 case $GSQ_PAIR in

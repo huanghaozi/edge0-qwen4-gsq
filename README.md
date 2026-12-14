@@ -52,6 +52,22 @@ bash tools/gsq.sh benchmark "$model" --length-627 --batch audit
 
 ## 4. 逐矩阵测量
 
+### v0.3.4：独立线程与按实测结果选择矩阵
+
+仅使用同一台机器、同一模型的 `matrix --all-dense --threads 16` 结果。可以直接用旧版 `dense.csv`，文件含 `output.weight` 时不必重复加入输出头测量。`--tp-threads 8` 选用双节点各 8 核的等总线程列，`--tp-threads 16` 选用双节点各 16 核列。每个矩阵默认要求中位数加速比至少 1.15 且节省至少 10 微秒。未测矩阵不拆分；若没有合格矩阵则使用 `off`。输出配置文件须为新文件。
+
+```bash
+MODEL=/storage/models/gsq
+PLAN=/storage/tmp/tp-16-8.json
+bash tools/gsq.sh tune /storage/tmp/dense.csv --threads 16 --tp-threads 8 --out "$PLAN"
+bash tools/gsq.sh latency "$MODEL" --threads 16 --tp-threads 8 --slots 64 --tp off head auto --profile "$PLAN" --runs 2 --tokens 16
+EDGE0_TP_PROFILE="$PLAN" bash tools/gsq.sh run --model "$MODEL" --device cpu --threads 16 --prefill-threads 16 --model-option experts=slots --model-option expert_slots=64 --memory-budget 10000000000 --user '你好' --max-tokens 16 --thinking off --verbose
+```
+
+不用 CSV 时可直接添加 `--model-option tensor_parallel=head --model-option tp_threads=8`，与 `--threads` 相互独立。`EDGE0_TP_PROFILE` 只用于 `run` 和 `chat`，不可与手工 TP 参数叠加。若无稳定收益，保持关闭。脚本按名称、形状和量化格式校验选中矩阵，不能替代完整模型输出核验。v0.3.3 的等线程列没有单独的误差列，调优后仍应使用 `benchmark --tp auto --profile "$PLAN"` 对比生成 ID。
+
+发行版另有 `bash tools/gsq.sh latency "$MODEL" --ops 2 --runs 1 --tokens 8`。`ops.csv` 按 GGML 操作累计统计，`leader_ms` 包含算子内部同步，`wait_ms` 只计主线程在算子之间的屏障等待，不可当成所有线程的空闲总量。阶段按张量宽度推断，单位置预填尾和批量核验可能误分类。`--poll 0` 可对照 GGML 在图间直接休眠的效果。正式测速禁用 `--ops`，以 `summary.csv` 为准。
+
 ### 低 CPU 利用率与专家等待
 
 v0.3.3 起，`run --verbose` 额外输出 `GSQ_PROFILE`。`inputs_ple_s` 含输入准备和 PLE 查询，`expert_load_s` 含专家准备和等待（预填还含临时专家池构建），`graph_execute_s` 含计算和同步，`other_forward_s` 含建图、绑定和其他前向工作。Linux 以首次输出回调为近似分界，`avg_cpu_cores` 为进程 CPU 时间除以墙钟时间，`storage_read_bytes` 取自 `/proc/self/io`，不是专家逻辑加载量。最终吞吐以 `request_summary` 为准。

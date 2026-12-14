@@ -40,18 +40,19 @@ package() {
     git -C "$root" rev-parse HEAD > "$pkg/COMMIT"
     tar -czf "$dest/$name.tar.gz" -C "$work" "$name"
 }
-build "$root" "$work/base"
+mkdir "$work/src"
+cp -R "$root"/{cmake,src,tools,third_party,include,tests,examples,CMakeLists.txt} "$work/src/"
+patch --batch -d "$work/src" -p1 < "$root/tools/gsq-profile.patch"
+build "$work/src" "$work/base" -DCMAKE_C_FLAGS="-DGGML_GSQ_PROFILE=1 $(if [[ $arch == x86_64 ]]; then echo -march=x86-64-v3; fi)"
 ctest --test-dir "$work/base" -R '^(moe_test_exec_runtime|moe_test_exec_rows|moe_test_qwen4_mtp|moe_test_edge0_35b_slots_config|moe_test_model_slots_loading|moe_test_exec_budget|moe_test_weights_read_batch|moe_test_edge0_35b_estimate)$' --no-tests=error --output-on-failure
 "$work/base/bin/edge0-infer" info --verbose --probe
 python3 -S "$root/tools/assets/qwen4_gsq.py" --help
 package "$work/base" "$arch"
 if [[ $arch == aarch64 ]]; then
-    mkdir "$work/src"
-    cp -R "$root"/{cmake,src,tools,third_party,include,tests,examples,CMakeLists.txt} "$work/src/"
     for name in gsq-n2 gsq-pair; do patch --batch -d "$work/src" -p1 < "$root/tools/$name.patch"; done
     ggml="$work/src/third_party/ggml"
     cp "$root/tools/"{gsq-sve,gsq-pair}.h "$ggml/src/ggml-cpu/arch/arm/"
-    flags='-mcpu=neoverse-n2 -DGGML_GSQ_PAIR=3 -DGGML_GSQ_N2=1 -DGGML_GSQ_IQ3_ONLY=1'
+    flags='-mcpu=neoverse-n2 -DGGML_GSQ_PAIR=3 -DGGML_GSQ_N2=1 -DGGML_GSQ_IQ3_ONLY=1 -DGGML_GSQ_PROFILE=1'
     build "$work/src" "$work/n2" -DGGML_CPU_ARM_ARCH=armv9-a+dotprod+i8mm+bf16 "-DCMAKE_C_FLAGS=$flags" "-DCMAKE_CXX_FLAGS=$flags"
     "${CC:-cc}" -O3 -mcpu=neoverse-n2 -ffunction-sections -fdata-sections -Wl,--gc-sections -I"$ggml/include" -I"$ggml/src" -I"$ggml/src/ggml-cpu" "$root/tools/gsq_kernel_check.c" -lm -o "$work/n2/dot-check"
     "${CC:-cc}" -O3 -mcpu=neoverse-n2 -DGSQ_CHECK_POLICY -ffunction-sections -fdata-sections -Wl,--gc-sections -I"$ggml/include" -I"$ggml/src" -I"$ggml/src/ggml-cpu" "$root/tools/gsq_kernel_check.c" -lm -o "$work/n2/policy-check"

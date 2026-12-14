@@ -1,4 +1,6 @@
+// Modified for the independent Qwen4 GSQ CPU port; see repository NOTICE.
 #include "platform/backend.h"
+#include <cstdlib>
 #include <algorithm>
 #include <cctype>
 #include <thread>
@@ -117,14 +119,22 @@ std::pair<BackendFacility, std::string> BackendFacility::create(const std::strin
         if (threads.decode < 1 || threads.prefill < 1 || threads.decode > GGML_MAX_N_THREADS || threads.prefill > GGML_MAX_N_THREADS)
             return {BackendFacility{}, "CPU thread count exceeds threadpool capacity"};
         result.threads_ = threads;
-        // Keep default poll=50: sleeping reduces decode throughput. Do not set a
-        // CPU mask: GGML would permanently pin the calling thread as well.
+        // Bound spinning between graphs when CPU workers contend with TP or I/O.
         auto params = ggml_threadpool_params_default(threads.decode);
+        if(const char* value=std::getenv("EDGE0_GGML_POLL")) {
+            char* end=nullptr;
+            const long poll=std::strtol(value,&end,10);
+            if(end==value || *end || poll<0 || poll>100)
+                return {BackendFacility{},"EDGE0_GGML_POLL must be an integer from 0 to 100"};
+            params.poll=static_cast<uint32_t>(poll);
+        }
+        const auto poll=params.poll;
         result.decode_pool_ = make_pool(&params);
         if (!result.decode_pool_) return {BackendFacility{}, "CPU decode threadpool allocation failed"};
         result.prefill_pool_ = result.decode_pool_;
         if (threads.prefill != threads.decode) {
             params = ggml_threadpool_params_default(threads.prefill);
+            params.poll=poll;
             params.paused = true;
             result.prefill_pool_ = make_pool(&params);
             if (!result.prefill_pool_) return {BackendFacility{}, "CPU prefill threadpool allocation failed"};

@@ -19,7 +19,9 @@ def main():
         p.add_argument(name, type=Path)
     p.add_argument('--threads', type=int, default=14)
     p.add_argument('--split', default='auto')
-    p.add_argument('--tp', choices=['off','head','dense','compare'], default='off',
+    p.add_argument('--tp-threads',type=int,choices=range(1,257),metavar='N')
+    p.add_argument('--profile',type=Path)
+    p.add_argument('--tp', choices=['off','head','dense','auto','compare'], default='off',
                    help='Compare a pinned first-node baseline, layer split and row-sharded projections')
     p.add_argument('--mtp', action='store_true')
     p.add_argument('--batch', choices=['audit','commit'])
@@ -37,6 +39,10 @@ def main():
     p.add_argument('--runs', type=int, default=1)
     p.add_argument('--timeout', type=int, default=600)
     a = p.parse_args()
+    if a.tp=='auto':
+        if not a.profile: p.error('--tp auto requires --profile')
+        from validation.tp_profile import options
+        measured=options(a.profile,a.threads,a.tp_threads,a.model)
     if a.mapped and a.split=='auto':
         a.split='off'
     if a.tp!='off' and (a.split=='off' or sys.platform!='linux'):
@@ -104,6 +110,8 @@ def main():
                '--model-option', 'routing=' + route, '--model-option', 'numa_split=' + split]
         if tp!='off':
             cmd += ['--model-option','tensor_parallel='+tp]
+            if tp=='auto': cmd+=measured
+            elif a.tp_threads: cmd+=['--model-option',f'tp_threads={a.tp_threads}']
         if a.tp!='off' and split=='off':
             cmd = [sys.executable,str(ROOT/'tools'/'gsq_single_node.py'),a.split]+cmd
         if sys.platform == 'linux' and Path('/usr/bin/time').exists():

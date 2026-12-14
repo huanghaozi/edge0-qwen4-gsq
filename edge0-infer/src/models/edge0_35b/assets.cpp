@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <set>
 namespace edge0::models::edge0_35b {
 bool use_ahead_prefill(const model::ModelOptions& options, std::int64_t block_tokens) {
     const auto& read=options.at("prefill_read");
@@ -480,8 +481,29 @@ public:
     }
     Result<WeightDescription> describe_weight_storage(const AssetView& assets,const ModelOptions& opts) const override {
         const auto tp=opts.count("tensor_parallel")?opts.at("tensor_parallel"):"off";
+        const auto threads=opts.count("tp_threads")?opts.at("tp_threads"):"auto";
+        if(threads!="auto") {
+            const auto count=parse_count(threads);
+            if(tp=="off" || !count || count.value()<1 || count.value()>256)
+                return Error{ErrorCategory::invalid_argument,"tp_threads requires TP and a count from 1 to 256"};
+        }
+        std::set<std::string> selected;
+        if(tp=="auto") {
+            if(!opts.count("tp_select") || threads=="auto")
+                return Error{ErrorCategory::invalid_argument,"tensor_parallel=auto requires a measured tp_select list and tp_threads"};
+            const auto& names=opts.at("tp_select");
+            size_t start=0;
+            for(;;) {
+                const auto end=names.find(',',start);
+                const auto name=names.substr(start,end-start);
+                if((name!="output.weight" && !dense_projection(name)) || !assets.at("base").tensors.count(name) || !selected.insert(name).second)
+                    return Error{ErrorCategory::invalid_argument,"Unknown, duplicate or unsupported TP projection: "+name};
+                if(end==std::string::npos) break;
+                start=end+1;
+            }
+        } else if(opts.count("tp_select")) return Error{ErrorCategory::invalid_argument,"tp_select requires tensor_parallel=auto"};
         if(tp!="off") {
-            if(tp!="head" && tp!="dense") return Error{ErrorCategory::invalid_argument,"tensor_parallel must be off, head or dense"};
+            if(tp!="head" && tp!="dense" && tp!="auto") return Error{ErrorCategory::invalid_argument,"tensor_parallel must be off, head, dense or auto"};
             const auto numa=opts.count("numa_split")?opts.at("numa_split"):"auto";
             if(numa=="off")
                 return Error{ErrorCategory::invalid_argument,"tensor_parallel requires strict numa_split"};
@@ -504,7 +526,9 @@ public:
             return Error{ErrorCategory::incompatible,"routing=learned requires catalog role prerouter (prerouter.gguf)"};
         WeightDescription result;
         result.configuration={{"routing",{"actual","history","learned"},"actual"},{"experts",{"resident","slots"},"resident"},{"numa_split",{},"auto"},
-                              {"tensor_parallel",{"off","head","dense"},"off"}};
+                              {"tensor_parallel",{"off","head","dense","auto"},"off"}};
+        if(tp!="off") result.configuration.push_back({"tp_threads",{},"auto"});
+        if(tp=="auto") result.configuration.push_back({"tp_select",{},""});
         if(routing=="learned") {
             auto limit=parse_count(opts.count("prefetch_k")?opts.at("prefetch_k"):"2");
             if(!limit || limit.value()<1 || limit.value()>8)
@@ -559,7 +583,9 @@ public:
                 continue;
             }
             size_t nd=4; while(nd>1 && t.ne[nd-1]==1) --nd;
-            if(role=="base" && tp!="off" && (t.name=="output.weight" || (tp=="dense" && dense_projection(t.name)))) {
+            const bool shard=tp=="auto" ? selected.count(t.name)!=0 :
+                tp!="off" && (t.name=="output.weight" || (tp=="dense" && dense_projection(t.name)));
+            if(role=="base" && shard) {
                 if(nd!=2 || t.ne[1]<=0 || t.ne[1]%2) return Error{ErrorCategory::incompatible,"Invalid row split: "+t.name};
                 const auto rows=t.ne[1]/2;
                 for(int lane=0;lane<2;++lane) {

@@ -29,7 +29,7 @@ static void compare(RowWorkers& workers, ggml_type type, int k, int n) {
     ggml_build_forward_expand(graph, expected);
     for (int pass = 0; pass < 4; ++pass) {
         for (int i = 0; i < k*n; ++i) static_cast<float*>(x->data)[i] = std::cos(i*0.011f + pass);
-        CHECK(ggml_graph_compute_with_ctx(ctx, graph, 3) == GGML_STATUS_SUCCESS);
+        CHECK(ggml_graph_compute_with_ctx(ctx, graph, pass + 1) == GGML_STATUS_SUCCESS);
         for (int i = 0; i < 17*n; ++i) {
             const float ref = static_cast<float*>(expected->data)[i];
             CHECK(std::fabs(static_cast<float*>(actual->data)[i] - ref) <= 0.001f*(1 + std::fabs(ref)));
@@ -52,4 +52,11 @@ int main() {
                       GGML_TYPE_IQ4_XS, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32})
         compare(workers, type, 8192, 11);
     CHECK(starts == 5);
+    RowWorkers single;
+    for (int side = 0; side < 2; ++side)
+        CHECK(single.start(side, 1, cpu, [] { return true; }));
+    compare(single, GGML_TYPE_Q5_K, 2048, 2);
+    auto concurrent = std::async(std::launch::async, [&] { compare(workers, GGML_TYPE_F32, 2048, 1); });
+    compare(workers, GGML_TYPE_Q5_K, 2048, 2);
+    concurrent.get();
 }

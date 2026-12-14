@@ -44,6 +44,7 @@ struct Stages {
     TransferHook transfer = {};
     std::shared_ptr<StageRuns> runs = {};
     std::shared_ptr<NumaSplit> numa = {};
+    std::string tp_threads = "auto";
     bool mixed() const { return prefill != decode; }
     const std::shared_ptr<Backend>& of(Phase phase) const { return phase == Phase::prefill ? prefill : decode; }
 };

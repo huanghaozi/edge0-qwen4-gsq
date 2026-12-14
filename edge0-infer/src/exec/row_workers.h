@@ -49,14 +49,14 @@ class RowWorkers {
                 const auto dot_type = traits->vec_dot_type;
                 const int k = static_cast<int>(w->ne[0]);
                 const size_t stride = ggml_row_size(dot_type, k);
-                if (!index) {
-                    if (dot_type != GGML_TYPE_F32) {
-                        auto convert = ggml_get_type_traits_cpu(dot_type)->from_float;
-                        for (auto n = first; n < end; ++n)
-                            convert(static_cast<const float*>(x->data) + n*k, storage + (n-first)*stride, k);
+                if (!index && dot_type != GGML_TYPE_F32) {
+                    auto convert = ggml_get_type_traits_cpu(dot_type)->from_float;
+                    for (auto n = first; n < end; ++n)
+                        convert(static_cast<const float*>(x->data) + n*k, storage + (n-first)*stride, k);
+                    if (count > 1) {
+                        lock.lock(); prepared = seen; lock.unlock();
+                        ready.notify_all();
                     }
-                    lock.lock(); prepared = seen; lock.unlock();
-                    ready.notify_all();
                 }
                 const int64_t offset = side ? dst->src[0]->ne[1] : 0;
                 const int64_t begin = w->ne[1]*index/count, limit = w->ne[1]*(index+1)/count;
@@ -85,9 +85,22 @@ class RowWorkers {
         }
     } groups_[2];
     std::mutex dispatch_;
+    std::condition_variable available_;
+    ggml_tensor* completed_ = nullptr;
+    int followers_ = 0;
 
-    void compute(ggml_tensor* dst) {
-        std::lock_guard<std::mutex> serial(dispatch_);
+    void compute(ggml_tensor* dst, int nth) {
+        // GGML calls every graph thread even for a one-task custom op. Let the first
+        // arrival dispatch; the others block here instead of spinning at its barrier.
+        std::unique_lock<std::mutex> serial(dispatch_);
+        available_.wait(serial, [&] { return !completed_ || completed_ == dst; });
+        if (completed_) {
+            if (!--followers_) {
+                completed_ = nullptr;
+                available_.notify_all();
+            }
+            return;
+        }
         const auto* w = dst->src[0];
         const auto type = ggml_get_type_traits_cpu(w->type)->vec_dot_type;
         const int64_t tile = type == GGML_TYPE_F32 ? 8 : std::min<size_t>(8, capacity/ggml_row_size(type, w->ne[0]));
@@ -99,12 +112,20 @@ class RowWorkers {
                 group.end = std::min(n+tile, dst->ne[1]);
                 group.remaining = group.threads.size();
                 ++group.generation;
+                if (type == GGML_TYPE_F32) {
+                    group.prepared = group.generation;
+                    group.ready.notify_all();
+                }
                 group.launch.notify_one();
             }
             for (auto& group : groups_) {
                 std::unique_lock<std::mutex> lock(group.mutex);
                 group.done.wait(lock, [&] { return !group.remaining; });
             }
+        }
+        if (nth > 1) {
+            completed_ = dst;
+            followers_ = nth - 1;
         }
     }
 public:
@@ -136,8 +157,8 @@ public:
         if (type != GGML_TYPE_F32 && (!ggml_get_type_traits_cpu(type)->from_float ||
             a->ne[0] % ggml_blck_size(type) || ggml_row_size(type, a->ne[0]) > capacity)) return nullptr;
         return ggml_custom_4d(ctx, GGML_TYPE_F32, a->ne[1]+b->ne[1], x->ne[1], 1, 1, args, 3,
-            [](ggml_tensor* dst, int ith, int, void* data) {
-                if (!ith) static_cast<RowWorkers*>(data)->compute(dst);
+            [](ggml_tensor* dst, int, int nth, void* data) {
+                static_cast<RowWorkers*>(data)->compute(dst, nth);
             }, 1, this);
     }
 };

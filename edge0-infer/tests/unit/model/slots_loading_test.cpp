@@ -19,7 +19,7 @@ struct Fake final:model::Adapter {
         const auto& tensor=assets.at("base").tensors.at("a");
         weights::Source source{tensor.path,tensor.offset,16,{GGML_TYPE_F32,{4}}};
         model::WeightDescription d;d.resident.push_back({"a","base","a",source});
-        d.configuration={{"numa_split",{},automatic?"auto":"off"},{"tensor_parallel",{},"off"}};
+        d.configuration={{"numa_split",{},automatic?"auto":"off"},{"tensor_parallel",{},"off"},{"tp_threads",{},"auto"}};
         if(split_weights) {
             d.resident.push_back({"b","base","blk.1.weight",source});
             using Placement=model::ResidentWeight::Placement;
@@ -52,6 +52,11 @@ int main(int argc,char** argv) {
         auto rejected=model::load(unknown,{&fake},budget,{{"CPU",backend}});
         CHECK(!rejected && rejected.error().category==ErrorCategory::invalid_argument);
         CHECK(rejected.error().message.find("unknown-option")!=std::string::npos);
+        auto explicit_threads=request;
+        explicit_threads.options["tp_threads"]="2";
+        rejected=model::load(explicit_threads,{&fake},budget,{{"CPU",backend}});
+        CHECK(!rejected && rejected.error().category==ErrorCategory::invalid_argument);
+        CHECK(rejected.error().message.find("tp_threads")!=std::string::npos);
         CHECK(reads==0 && budget.current()==0);
     }
     {
@@ -73,11 +78,21 @@ int main(int argc,char** argv) {
         }
         fake.slots=false;fake.split_weights=true;
         strict.options["numa_split"]="0:1:1";
+        strict.options["tensor_parallel"]="head";
+        strict.options["tp_threads"]="257";
+        {
+            auto rejected=model::load(strict,{&fake},budget,{{"CPU",backend}});
+            CHECK(!rejected && reads==0 && budget.current()==0);
+            CHECK(rejected.error().category==ErrorCategory::unsupported ||
+                  (rejected.error().category==ErrorCategory::invalid_argument && rejected.error().message.find("tp_threads")!=std::string::npos));
+        }
+        strict.options["tp_threads"]="1";
         {
             auto loaded=model::load(strict,{&fake},budget,{{"CPU",backend}});
             if(loaded) {
                 const auto& model=*loaded.value();
                 CHECK(model.numa && model.numa==model.stages.numa);
+                CHECK(model.stages.tp_threads=="1");
                 CHECK(model.resident.at("a").storage!=model.resident.at("b").storage);
                 CHECK(model.resident.at("left").storage==model.resident.at("a").storage);
                 CHECK(model.resident.at("right").storage==model.resident.at("b").storage);
@@ -107,6 +122,7 @@ int main(int argc,char** argv) {
                 automatic.options=options;
                 auto loaded=take(model::load(automatic,{&fake},budget,{{"CPU",backend}}));
                 CHECK(!loaded->numa && loaded->options.at("numa_split")=="off");
+                CHECK(loaded->options.at("tp_threads")=="auto");
             }
         }
         automatic.options={{"numa_split","off"}};

@@ -5,6 +5,13 @@ source "$here/gsq_env.sh"
 root=$(dirname "$here")
 bin=${EDGE0_BIN_DIR:-$root/bin}
 case ${1:-} in
+    run|chat)
+        if [[ -n ${EDGE0_TP_PROFILE:-} ]]; then
+            exec python3 "$here/validation/tp_profile.py" --exec "$bin/edge0-infer" "$@"
+        fi
+        exec "$bin/edge0-infer" "$@" ;;
+    tune) shift; exec python3 "$here/validation/tp_profile.py" "$@" ;;
+    latency) shift; exec python3 "$here/validation/slot_latency.py" --binary "$bin/edge0-infer" "$@" ;;
     assemble) shift; exec python3 "$here/assets/qwen4_gsq.py" "$@" ;;
     verify) shift; exec python3 "$here/assets/check_assets.py" check "$@" ;;
     matrix) shift; exec "$bin/edge0-matrix-bench" "$@" ;;

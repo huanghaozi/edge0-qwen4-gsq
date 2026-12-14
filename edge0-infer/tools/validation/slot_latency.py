@@ -18,16 +18,26 @@ def main():
     p.add_argument('--slots',type=int,nargs='+',default=[32])
     p.add_argument('--runs',type=int,default=2)
     p.add_argument('--timeout',type=int,default=600)
-    p.add_argument('--tp',nargs='+',choices=['off','head','dense'],default=['off'])
+    p.add_argument('--tp',nargs='+',choices=['off','head','dense','auto'],default=['off'])
+    p.add_argument('--tp-threads',type=int,choices=range(1,257),metavar='N')
+    p.add_argument('--profile',type=Path)
+    p.add_argument('--ops',type=int,choices=[0,1,2],default=0)
+    p.add_argument('--poll',type=int,choices=range(101),metavar='0..100')
     p.add_argument('--budget',type=int,default=10000000000)
     p.add_argument('--user',default='Explain how a compiler optimizes matrix multiplication, with a worked example.')
     args=p.parse_args()
+    if 'auto' in args.tp:
+        if not args.profile: p.error('auto requires --profile')
+        from tp_profile import options
+        measured=options(args.profile,args.threads,args.tp_threads,args.model)
     if min(args.threads,args.runs,args.budget)<1 or args.tokens<2 or not all(8<=s<=256 for s in args.slots):
         p.error('invalid workload')
     scratch=Path(os.environ.get('EDGE0_TMPDIR','/storage/tmp')).resolve(strict=True)
     out=Path(tempfile.mkdtemp(prefix='edge0-profile.',dir=scratch))
     print('Logs:',out,flush=True)
     env=dict(os.environ,TMPDIR=str(scratch),TMP=str(scratch),TEMP=str(scratch),EDGE0_QWEN4_SLOT_TRANSFERS='1')
+    env['EDGE0_GSQ_PROFILE']=str(args.ops)
+    if args.poll is not None: env['EDGE0_GGML_POLL']=str(args.poll)
     for key in ('EDGE0_TEACHER_TRACE','EDGE0_MTP','EDGE0_MAP_EXPERTS'):
         env.pop(key,None)
     baseline=None
@@ -41,6 +51,8 @@ def main():
                  '--model-option',f'expert_slots={slots}','--model-option',f'tensor_parallel={tp}',
                  '--memory-budget',str(args.budget),'--max-tokens',str(args.tokens),'--temperature','0',
                  '--presence-penalty','0','--thinking','off','--user',args.user]
+            if tp=='auto': cmd+=measured
+            elif tp!='off' and args.tp_threads: cmd+=['--model-option',f'tp_threads={args.tp_threads}']
             run=subprocess.run(cmd,env=env,capture_output=True,timeout=args.timeout)
             (out/(label+'.stderr')).write_bytes(run.stderr)
             (out/(label+'.txt')).write_bytes(run.stdout)
@@ -53,6 +65,13 @@ def main():
             print(label, 'tok/s',round(row['request_summary']['decode_tokens_per_second'],3),
                   'tokens',row['generated_count'],'peak_RSS',row['memory_snapshot']['rss']['values']['peak_bytes'],flush=True)
             for line in lines:
+                if line.startswith('gsq-profile '):
+                    op=dict(test=label,**dict(x.split('=',1) for x in line.split()[1:] if '=' in x))
+                    if 'op' in op:
+                        with (out/'ops.csv').open('a',newline='',encoding='utf8') as f:
+                            writer=csv.DictWriter(f,fieldnames=list(op))
+                            if not f.tell(): writer.writeheader()
+                            writer.writerow(op)
                 if line.startswith(('GSQ_PROFILE','NUMA:')): print(line,flush=True)
                 if not line.startswith('GSQ_PROFILE '): continue
                 data=dict(test=label,**dict(x.split('=',1) for x in line.split()[1:]))

@@ -41,6 +41,17 @@ int main(int argc,char** argv) {
                                     "blk.39.hc_ffn_down_inject.weight","output_hc_up.weight","blk.40.attn_q.weight"})
             assets["base"].tensors[name]={name,"base","dummy","q8_0",{64,6,1,1},{34,68,408,408},128,408,32};
         CHECK(qwen.describe_weight_storage(assets,{{"tensor_parallel","head"}}));
+        CHECK(!qwen.describe_weight_storage(assets,{{"tp_threads","8"}}));
+        CHECK(!qwen.describe_weight_storage(assets,{{"tensor_parallel","head"},{"tp_threads","0"}}));
+        CHECK(!qwen.describe_weight_storage(assets,{{"tensor_parallel","auto"},{"tp_threads","8"}}));
+        model::ModelOptions measured={{"tensor_parallel","auto"},{"tp_threads","8"},{"tp_select","output_hc_up.weight"}};
+        const auto chosen=take(qwen.describe_weight_storage(assets,measured));
+        CHECK(std::count_if(chosen.resident.begin(),chosen.resident.end(),[](const auto& w){return w.name=="output_hc_up.weight";})==2);
+        CHECK(std::count_if(chosen.resident.begin(),chosen.resident.end(),[](const auto& w){return w.name=="output.weight";})==1);
+        for(const char* bad:{"","output.weight,output.weight","blk.40.attn_q.weight","blk.0.ffn_gate_exps.weight","nonexistent"}) {
+            measured["tp_select"]=bad;
+            CHECK(!qwen.describe_weight_storage(assets,measured));
+        }
         CHECK(qwen.describe_weight_storage(assets,{{"tensor_parallel","dense"},{"numa_split","auto"}}));
         for(const std::string mode:{"resident","slots"}) for(const std::string tp:{"off","head","dense"}) {
             auto desc=take(qwen.describe_weight_storage(assets,{{"experts",mode},{"tensor_parallel",tp},{"numa_split","1:0:20"}}));

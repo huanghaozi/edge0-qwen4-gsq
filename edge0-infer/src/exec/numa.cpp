@@ -1,4 +1,5 @@
 #include "exec/numa.h"
+#include <algorithm>
 #include <cstdio>
 #include <limits>
 #include <string_view>
@@ -46,6 +47,15 @@ std::string automatic_numa_split(std::size_t layers, const Stages& stages) {
     (void)layers; (void)stages;
 #endif
     return "off";
+}
+Result<int> resolve_tp_threads(const std::string& text, int ggml_threads, int allowed_cpus) {
+    if (text == "auto") return std::min(ggml_threads, allowed_cpus);
+    int count;
+    if (!number(text, count) || count < 1 || count > 256)
+        return Error{ErrorCategory::invalid_argument, "tp_threads must be auto or an integer from 1 to 256"};
+    if (count > allowed_cpus)
+        return Error{ErrorCategory::invalid_argument, "tp_threads=" + text + " exceeds " + std::to_string(allowed_cpus) + " allowed CPUs"};
+    return count;
 }
 Result<NumaLayout> parse_numa_split(const std::string& text, std::size_t layers) {
     std::string_view s(text);
@@ -107,10 +117,12 @@ struct NumaLane::Impl {
         { std::lock_guard<std::mutex> lock(mutex); pending = [task] { (*task)(); }; }
         ready.notify_one(); return result.get();
     }
-    Status start(const std::shared_ptr<Backend>& backend, int id) {
+    Status start(const std::shared_ptr<Backend>& backend, int id, const std::string& tp_threads) {
         owner = backend;
         if (auto why=node.discover(id); !why.empty()) return unsupported(why);
-        row_threads = std::min(node.cpu_count(), backend->facility->cpu_threads());
+        auto count = resolve_tp_threads(tp_threads, backend->facility->cpu_threads(), node.cpu_count());
+        if (!count) return Error{count.error().category, count.error().message + " on NUMA node " + std::to_string(id)};
+        row_threads = count.value();
         type = *ggml_backend_cpu_buffer_type();
         type.context = this; type.device = backend->facility->device();
         type.iface.alloc_buffer = allocate;
@@ -184,6 +196,8 @@ void NumaSplit::start_rows() {
                          [lane] { return !lane->bind_loader_thread(); })) return;
     }
     rows_ = std::move(rows);
+    std::fprintf(stderr, "NUMA: TP worker pools node %d=%d, node %d=%d\n",
+                 layout_.first, lanes_[0]->impl_->row_threads, layout_.second, lanes_[1]->impl_->row_threads);
 }
 ggml_tensor* parallel_mm(ggml_context* ctx, ggml_tensor* a, ggml_tensor* b, ggml_tensor* x,
                          const std::shared_ptr<NumaSplit>& split) {
@@ -234,7 +248,11 @@ ggml_tensor* parallel_mm(ggml_context*, ggml_tensor*, ggml_tensor*, ggml_tensor*
 #endif
 NumaLane::~NumaLane() = default;
 Result<std::shared_ptr<NumaSplit>> NumaSplit::create(const std::string& text,std::size_t layers,const Stages& stages) {
-    if (text == "off") return std::shared_ptr<NumaSplit>{};
+    const auto& tp_threads = stages.tp_threads;
+    if (text == "off") {
+        if (tp_threads != "auto") return Error{ErrorCategory::invalid_argument, "Explicit tp_threads requires strict NUMA"};
+        return std::shared_ptr<NumaSplit>{};
+    }
     auto parsed=parse_numa_split(text,layers); if (!parsed) return parsed.error();
 #if defined(__linux__) && !defined(__ANDROID__)
     if (!single_cpu(stages))
@@ -248,7 +266,7 @@ Result<std::shared_ptr<NumaSplit>> NumaSplit::create(const std::string& text,std
     try {
         for (int i=0;i<2;++i) {
             auto& lane=result->lanes_[i]; lane=std::shared_ptr<NumaLane>(new NumaLane);
-            if (auto e=lane->impl_->start(stages.prefill,i ? parsed.value().second : parsed.value().first)) return *e;
+            if (auto e=lane->impl_->start(stages.prefill,i ? parsed.value().second : parsed.value().first,tp_threads)) return *e;
         }
     } catch (const std::system_error& e) { return unsupported(e.what()); }
     std::fprintf(stderr,"NUMA: selected nodes %d,%d (split layer %zu, strict)\n",

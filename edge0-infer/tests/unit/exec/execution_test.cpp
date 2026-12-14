@@ -58,6 +58,17 @@ int main() {
         for (auto bad : {"", "0:0:1", "-1:0:1", "0:1:0", "0:1:40", "0:1:1:", "0::1", "0:1: 1", "2147483648:1:1", "0:1:18446744073709551616"})
             CHECK(!parse_numa_split(bad, 40));
         CHECK(!take(NumaSplit::create("off", 40, {})));
+        Stages explicit_threads{b, b};
+        explicit_threads.tp_threads = "1";
+        CHECK(!NumaSplit::create("off", 40, explicit_threads));
+        CHECK(take(resolve_tp_threads("auto", 4, 12)) == 4);
+        CHECK(take(resolve_tp_threads("auto", 12, 4)) == 4);
+        CHECK(take(resolve_tp_threads("1", 8, 4)) == 1);
+        CHECK(take(resolve_tp_threads("8", 2, 8)) == 8);
+        CHECK(take(resolve_tp_threads("256", 1, 256)) == 256);
+        CHECK(!resolve_tp_threads("8", 16, 7));
+        for (auto bad : {"", "0", "-1", "+1", " 1", "1 ", "1x", "AUTO", "257", "2147483648"})
+            CHECK(!resolve_tp_threads(bad, 8, 512));
         CHECK(!NumaSplit::create("0:1:20", 40, {b, backend()}));
         auto split = NumaSplit::create("0:1:20", 40, {b, b});
         if (!split) {
