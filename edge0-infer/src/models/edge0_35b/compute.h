@@ -1,5 +1,6 @@
 #pragma once
 #include "models/api/compute.h"
+#include <array>
 namespace edge0::exec { class NumaSplit; }
 namespace edge0::models::edge0_35b {
 inline const std::vector<std::uint32_t>& attention_layers(const model::ModelDefinition& definition) {
@@ -43,8 +44,18 @@ const ModelCompute& compute();
 }
 
 namespace edge0::models::edge0_35b {
+// Prefill replaces the table instead of mutating a saved prompt. Decode
+// advances only the position, which each checkpoint records separately.
+struct PromptExperts {
+    exec::Budget::Ticket charge;
+    std::array<std::array<std::uint32_t,256>,40> counts{};
+    std::array<std::array<float,256>,40> bias{};
+    std::int64_t next = 0;
+};
 struct CheckpointState {
     std::map<std::uint32_t, DeltaState> layers;
+    std::shared_ptr<PromptExperts> prompt;
+    std::int64_t prompt_next = 0;
     bool valid = false;
 };
 exec::Status copy_block_snapshot(session::StateStore&, bool restore);

@@ -128,6 +128,7 @@ exec::Status reset_session(const std::shared_ptr<model::LoadedModel>& model,
     if(!finished) return finished.error();
     states.remove("aux.prerouter");
     states.remove("aux.qwen4_slot_transfers");
+    states.remove("aux.qwen4_prompt_experts");
     if (auto error = discard_saved_state(states)) return error;
     states.remove("aux.history");
     for (const auto layer : state_layers(model->assets.definition)) {
@@ -297,8 +298,22 @@ exec::Status copy_checkpoint(session::StateStore& states, bool restore, const ch
                                      restore ? pair.first->tensor() : pair.second->tensor());
         }
     }
+    constexpr auto key = "aux.qwen4_prompt_experts";
+    if (restore) {
+        states.remove("aux.prerouter");
+        states.remove("aux.history");
+        states.remove(key);
+        if (saved->prompt) {
+            saved->prompt->next = saved->prompt_next;
+            if (auto error = states.put(key, saved->prompt)) return error;
+        }
+    } else {
+        auto prompt = states.get<PromptExperts>(key);
+        if (!prompt) return prompt.error();
+        saved->prompt = prompt.value();
+        saved->prompt_next = saved->prompt ? saved->prompt->next : 0;
+    }
     saved->valid = true;
-    if (restore) { states.remove("aux.prerouter"); states.remove("aux.history"); }
     return {};
 }
 }
@@ -311,7 +326,7 @@ exec::Status discard_saved_state(session::StateStore& states) {
     auto saved_result=states.get<CheckpointState>("aux.checkpoint");
     if (!saved_result) return saved_result.error();
     auto saved=saved_result.value();
-    if (saved) saved->valid = false;
+    if (saved) { saved->valid = false; saved->prompt.reset(); }
     return {};
 }
 }

@@ -60,6 +60,25 @@ std::pair<std::size_t,std::size_t> group(const std::shared_ptr<exec::Backend>& b
 }
 int main(int argc,char** argv) {
     auto backend=test::backend(argc,argv);
+    {
+        Files files(4096);
+        exec::Budget budget(1<<20);
+        weights::Weights weights(budget,4);
+        auto file=take(weights.indexed_rows((files.directory/"a").string()));
+        auto id=take(file->identity());
+        std::uint64_t offsets[]{3072,0,128,128};
+        unsigned char rows[1024]{};
+        CHECK(weights.read_scattered(file,id,offsets,4,rows,256));
+        auto storage=take(weights.create_storage(backend,{{{GGML_TYPE_I8,{256}},1}},
+            exec::Purpose::resident_weights,weights::Protection::group));
+        CHECK(!weights.read_scattered(file,id,offsets,4,rows,256));
+        for(int j=0;j<4;++j) CHECK(!std::memcmp(rows+256*j,files.bytes.data()+offsets[j],256));
+        offsets[0]=4096;
+        std::memset(rows,0,sizeof(rows));
+        CHECK(weights.read_scattered(file,id,offsets,4,rows,256));
+        CHECK(!std::memcmp(rows+768,files.bytes.data()+128,256));
+        CHECK(!weights.close(storage));
+    }
     const auto one=group(backend,1,16,0,1);
     CHECK(one.first==1 && one.second==1);
     CHECK(one==group(backend,8,16,0,1));CHECK(one==group(backend,64,16,0,1));

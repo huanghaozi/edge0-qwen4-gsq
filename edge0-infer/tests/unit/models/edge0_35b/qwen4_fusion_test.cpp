@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 using namespace edge0::models::edge0_35b;
 
@@ -43,13 +44,19 @@ int main() {
     auto* fast = fusion::mix(c, x, logits, fusion::Mode::fast);
     auto* approx = fusion::gate(c, ones, z, fusion::Mode::fast);
     auto* original = ggml_sigmoid(c, z);
-    std::pair<ggml_tensor*, ggml_tensor*> pairs[] = {
+    std::vector<std::pair<ggml_tensor*, ggml_tensor*>> pairs = {
         {reference, exact},
         {original, fusion::gate(c, ones, z, fusion::Mode::exact)},
         {sum(ggml_mul(c, down, weights)), fusion::experts(c, down, scores)},
         {ggml_add(c, x, ggml_mul(c, ggml_repeat(c, update, x), scale)), fusion::combine(c, x, update, inject)},
         {ggml_mul(c, ggml_silu(c, a), b), ggml_swiglu_split(c, a, b)},
     };
+    for(int k=1;k<8;++k) {
+        auto* values=tensor(2048,k,0.67f);
+        auto* probs=tensor(k,1,0.32f);
+        pairs.emplace_back(sum(ggml_mul(c,values,ggml_reshape_2d(c,probs,1,k))),
+                           fusion::experts(c,values,probs));
+    }
     auto* graph = ggml_new_graph(c);
     for (auto pair : pairs) {
         ggml_build_forward_expand(graph, pair.first);
@@ -57,11 +64,23 @@ int main() {
     }
     ggml_build_forward_expand(graph, fast);
     ggml_build_forward_expand(graph, approx);
+    auto* latin=tensor(16384,1,0.44f);
+    auto* cjk=tensor(65536,1,2.4f);
+    auto* special=tensor(512,1,3.12f);
+    auto* combined=fusion::merge_head(c,latin,cjk,special);
+    ggml_build_forward_expand(graph,combined);
     float peak = 0.f;
     for (int threads : {1, 3, 8, 16}) {
         for (int i = 0; i < 4096; ++i)
             ggml_set_f32_1d(z, i, (i-2048) * (threads == 1 ? 0.1f : 0.0007f * threads));
         CHECK(ggml_graph_compute_with_ctx(c, graph, threads) == GGML_STATUS_SUCCESS);
+        for(int i=0;i<248320;++i) {
+            float expected=-10000.f;
+            if(i<16384) expected=ggml_get_f32_1d(latin,i);
+            if(i>=90112 && i<155648) expected=ggml_get_f32_1d(cjk,i-90112);
+            if(i>=247808) expected=ggml_get_f32_1d(special,i-247808);
+            CHECK(ggml_get_f32_1d(combined,i)==expected);
+        }
         for (auto pair : pairs) {
             CHECK(ggml_are_same_shape(pair.first, pair.second));
             CHECK(!std::memcmp(pair.first->data, pair.second->data, ggml_nbytes(pair.first)));

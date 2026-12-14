@@ -8,7 +8,7 @@
 namespace edge0::models::edge0_35b::fusion {
 namespace {
 // The adapter validates these dimensions before graph construction.
-constexpr int width = 2048, streams = 4, top = 8;
+constexpr int width = 2048, streams = 4;
 
 void check_vector(const ggml_tensor* t, int size) {
     GGML_ASSERT(t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && ggml_nelements(t) == size);
@@ -18,7 +18,7 @@ const float* input(ggml_tensor* dst, int index) {
     return static_cast<const float*>(dst->src[index]->data);
 }
 
-// Split along the embedding dimension. Each worker reduces the same eight
+// Split along the embedding dimension. Each worker reduces the selected
 // experts (or four streams) in the original order, even for odd thread counts.
 int boundary(int n, int i, int nth) { return 16 * ((n / 16) * i / nth); }
 
@@ -77,6 +77,7 @@ void add_update(ggml_tensor* dst, int ith, int nth, void*) {
 }
 
 void weighted_sum(ggml_tensor* dst, int ith, int nth, void*) {
+    const int top = int(dst->src[0]->ne[1]);
     const auto* down = input(dst, 0);
     const auto* scores = input(dst, 1);
     auto* out = static_cast<float*>(dst->data);
@@ -86,6 +87,26 @@ void weighted_sum(ggml_tensor* dst, int ith, int nth, void*) {
         for (int j = 1; j < top; ++j) sum += down[j*width+i] * scores[j];
         out[i] = sum;
     }
+}
+
+// Optional approximate head for the GSQ vocabulary. Preserve the byte
+// alphabet, frequent Latin pieces, the main CJK range and special tokens.
+constexpr int starts[] = {0, 90112, 247808};
+constexpr int ends[] = {16384, 155648, 248320};
+// Keep the greedy consistency check's full-vocabulary FP32 sum finite.
+constexpr float excluded = -10000.f;
+void expand_vocabulary(ggml_tensor* dst, int ith, int nth, void*) {
+    const int lo=boundary(ends[2],ith,nth), hi=boundary(ends[2],ith+1,nth);
+    auto* out=static_cast<float*>(dst->data);
+    int cursor=lo;
+    for(int i=0;i<3;++i) {
+        const int a=std::max(lo,starts[i]), b=std::min(hi,ends[i]);
+        if(a>=b) continue;
+        std::fill(out+cursor,out+a,excluded);
+        std::memcpy(out+a,input(dst,i)+(a-starts[i]),(b-a)*sizeof(float));
+        cursor=b;
+    }
+    std::fill(out+cursor,out+hi,excluded);
 }
 
 template<int count>
@@ -117,10 +138,30 @@ ggml_tensor* combine(ggml_context* c, ggml_tensor* residual, ggml_tensor* update
 }
 
 ggml_tensor* experts(ggml_context* c, ggml_tensor* down, ggml_tensor* scores) {
+    const int top = int(down->ne[1]);
+    GGML_ASSERT(top >= 1 && top <= 8);
     check_vector(down, width * top);
     check_vector(scores, top);
     ggml_tensor* args[] = {down, scores};
     auto* result = ggml_custom_4d(c, GGML_TYPE_F32, width, 1, 1, 1, args, 2, weighted_sum, GGML_N_TASKS_MAX, nullptr);
     return ggml_set_name(result, "gsq.fusion");
+}
+
+ggml_tensor* chinese_head(ggml_context* c, ggml_tensor* w, ggml_tensor* x) {
+    check_vector(x,width);
+    GGML_ASSERT(w->ne[0]==width && w->ne[1]==ends[2] && ggml_is_matrix(w));
+    ggml_tensor* parts[3];
+    for (int i=0;i<3;++i) {
+        auto* rows=ggml_view_2d(c,w,width,ends[i]-starts[i],w->nb[1],starts[i]*w->nb[1]);
+        parts[i]=ggml_mul_mat(c,rows,x);
+    }
+    return merge_head(c,parts[0],parts[1],parts[2]);
+}
+
+ggml_tensor* merge_head(ggml_context* c, ggml_tensor* latin, ggml_tensor* cjk, ggml_tensor* special) {
+    ggml_tensor* parts[] = {latin,cjk,special};
+    for (int i=0;i<3;++i) check_vector(parts[i],ends[i]-starts[i]);
+    auto* y=ggml_custom_4d(c,GGML_TYPE_F32,ends[2],1,1,1,parts,3,expand_vocabulary,GGML_N_TASKS_MAX,nullptr);
+    return ggml_set_name(y,"gsq.zh_head");
 }
 }

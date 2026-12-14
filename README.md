@@ -4,9 +4,11 @@
 
 [编译好的 Linux 发行包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases) · [可选预测头](https://huggingface.co/huanghaozi/edge0-qwen4-gsq-prerouter) · [上游主模型](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [配置参考](edge0-infer/docs/configuration.md)
 
-## v0.3.8 先测平板单会话
+## v0.3.9 平板中文近似解码
 
-当前优先目标为平板单会话 10 tok/s，之后再评估双 N2 的 20 tok/s。尚未达标。使用 [通用 aarch64 发行包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/download/v0.3.8/edge0-gsq-linux-aarch64.tar.gz)，在已有 Debian 等 Linux 环境中执行 `bash tablet.sh`。模型默认位于 `/storage/models/gsq`，可以传 `--model`。使用 `bash tablet.sh bench` 做三轮正式长测，`bash tablet.sh run` 直接用优化配置推理。详见[平板中文指南](edge0-infer/tablet.zh-CN.md)。
+使用 [通用 aarch64 发行包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/download/v0.3.9/edge0-gsq-linux-aarch64.tar.gz)，在 Debian 等 Linux 环境中执行 **`bash tablet.sh turbo-run`** 推理，**`bash tablet.sh turbo`** 做三轮单会话测速。默认模型目录为 `/storage/models/gsq`，可以传 `--model`。开发构建在 8 核骁龙平板上的三轮解码中位数为 10.51 tok/s，范围 6.84~10.66。预填充约一分钟，另行计时。双 N2 的 20 tok/s 仍待实测。
+
+加速版按提示词预装专家，解码时每层从 96 个候选中选 4 个，并限制输出词表。可能遗漏词片、重复或回答错误。用 `bash tablet.sh turbo-quality` 对照相同前缀下的选词和自由生成。保留完整路由和词表可用 `bash tablet.sh run` 与 `bash tablet.sh bench`。详见[平板中文指南](edge0-infer/tablet.zh-CN.md)。
 
 ## 已经有模型，直接测试双 NUMA
 

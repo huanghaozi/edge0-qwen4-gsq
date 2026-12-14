@@ -70,6 +70,15 @@ struct Qwen4Inputs {
             }
             last={tok,last[0]};
             if(used==pending.size() || i+1==n) {
+                if(const char* flag=std::getenv("EDGE0_GSQ_PLE");
+                   flag && flag[0]=='1' && !flag[1] && n==1 && r.phase==exec::Phase::decode && !model->numa) {
+                    alignas(64) std::array<unsigned char,16*256> slab;
+                    check(model->weights.read_scattered(file,identity,pending.data(),used,slab.data(),t.nb[1]));
+                    for(size_t j=0;j<used;++j)
+                        unpack(slab.data()+j*t.nb[1],embeddings.data()+j*128,128);
+                    used=0;
+                    continue;
+                }
 #ifdef __linux__
                 for(size_t j=0;j<used;++j) file->hint(pending[j],t.nb[1]);
 #endif
@@ -115,6 +124,21 @@ std::shared_ptr<weights::Storage> qwen4_prefill_bank(model::LoadedModel& model,
     if(auto err=model.weights.fill_regions(write)) { model.weights.abandon(write); throw *err; }
     for(auto& binding:take(model.weights.complete(write))) prepared.bindings.at(binding.region/count).push_back(std::move(binding));
     return bank;
+}
+
+// An optional, prompt-dependent shortlist for the decode router. Scores
+// depend on the input routes only, never on LRU contents or future tokens.
+std::vector<int32_t> learn_prompt(PromptExperts& prompt, int layer, const std::vector<int32_t>& ids, size_t cap) {
+    auto& seen=prompt.counts.at(layer);
+    for (size_t j=0; j<ids.size(); ++j) seen.at(ids[j])+=uint32_t(8-j%8);
+    std::vector<int32_t> order(256);
+    std::iota(order.begin(),order.end(),0);
+    std::stable_sort(order.begin(),order.end(),[&](int a,int b){return seen[a]>seen[b];});
+    auto& mask=prompt.bias.at(layer);
+    mask.fill(-INFINITY);
+    order.resize(cap);
+    for (int id:order) mask[id]=0.f;
+    return order;
 }
 
 Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr<model::LoadedModel>& model,
@@ -197,7 +221,26 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
             reuse && reuse[0]=='1' && !reuse[1],backend,model->numa));
         SlotTransfers::Lane transient;
         Transfer residual;
-        std::vector<int32_t> actual(size_t(n)*8);
+        // The prompt and normal decode retain their original top-8 routing.
+        // Only explicitly requested one-token approximation changes the
+        // router width. Normalize the selected scores before the transfer.
+        const int64_t top=in.decode && model->options.count("decode_experts")?
+            std::stoll(model->options.at("decode_experts")):8;
+        const size_t cap=model->options.count("prompt_experts")?std::stoul(model->options.at("prompt_experts")):0;
+        std::shared_ptr<PromptExperts> prompt;
+        if(cap) {
+            const char* key="aux.qwen4_prompt_experts";
+            if(in.e) prompt=take(states.get<PromptExperts>(key));
+            if((prompt && prompt->next!=in.e) || (!prompt && (in.decode || in.e)))
+                throw Error{ErrorCategory::conflict,"Prompt shortlist needs continuous execution from prefill"};
+            if(!in.decode) {
+                auto previous=prompt;
+                prompt=std::make_shared<PromptExperts>();
+                prompt->charge=take(budget.reserve(sizeof(PromptExperts),exec::Purpose::metadata,"host"));
+                if(previous) prompt->counts=previous->counts;
+            }
+        }
+        std::vector<int32_t> actual(size_t(n)*top);
         std::vector<std::vector<int32_t>> traced;
         for(int l=0;l<40;++l) {
             layer=l;
@@ -232,7 +275,8 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
                 auto mix=b.hc_mix(x,pre+"hc_attn"); b.observe(mix.first,"attn_norm",l);
                 x=b.observe(b.hc_combine(x,attn?b.attention(mix.first,l):b.delta(mix.first,l),mix.second),"attn_residual",l);
                 mix=b.hc_mix(x,pre+"hc_ffn");
-                const auto route=b.route(mix.first,l);
+                auto* bias=prompt && in.decode ? take(b.graph->input("expert_bias",{GGML_TYPE_F32,{256,1}})) : nullptr;
+                const auto route=b.route(mix.first,l,top,bias);
                 auto* ids=ggml_cont(c,route.first); check(b.graph->output(ids));
                 ggml_set_name(ids,phase_name);
                 auto* head=pred?pred->build(b,l,mix.first,ids):nullptr;
@@ -254,6 +298,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
                     }
                 }
                 if(head) pred->bind(*plan,l);
+                if(bias) check(plan->set_inputs("expert_bias",prompt->bias[l].data(),256*sizeof(float)));
                 run(b,*plan,{attended,input,inject,scores});
                 check(plan->read_output(ids,actual.data(),0,actual.size()*sizeof(int32_t)));
                 result->bytes_read+=actual.size()*sizeof(int32_t);
@@ -290,13 +335,18 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
             } else {
                 const auto start=timing.stamp();
                 bank=qwen4_prefill_bank(*model,backend,l,actual,prepared);
+                if(prompt) {
+                    auto hot=learn_prompt(*prompt,l,actual,cap);
+                    auto primed=take(pool->await_ready(take(pool->prepare(hot))));
+                    activity.prefill+=primed.activity;
+                }
                 timing.add(timing.values.wait_seconds,start);
                 activity.prefill+=prepared.activity;
             }
             for(auto& id:actual) id=int32_t(prepared.mapping.at(id));
             segment="ffn";
             {
-                // Fixed top-8 FFN and HC combine, with room for LoRA and observations.
+                // FFN and HC combine, with room for LoRA and observations.
                 auto b=builder(128);
                 const char* names[]={"ffn_gate_exps.weight","ffn_up_exps.weight","ffn_down_exps.weight"};
                 for(size_t p=0;p<3;++p) {
@@ -304,7 +354,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
                     check(b.graph->bind_weights(view.tensor,backend,view.use));
                     b.bound.emplace("base:"+pre+names[p],view.tensor);
                 }
-                auto* mapped=take(b.graph->input("slots",{GGML_TYPE_I32,{8,n}}));
+                auto* mapped=take(b.graph->input("slots",{GGML_TYPE_I32,{top,n}}));
                 auto* ffn=b.ffn(take(b.graph->bind_states(input)),l,mapped,take(b.graph->bind_states(scores)));
                 ggml_set_name(ffn,phase_name);
                 auto* x=b.hc_combine(take(b.graph->bind_states(attended)),ffn,take(b.graph->bind_states(inject)));
@@ -337,14 +387,16 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
         auto* idx=take(b.graph->input("outputs",{GGML_TYPE_I32,{int64_t(in.outputs.size())}}));
         auto* x=ggml_reshape_3d(c,ggml_get_rows(c,flat,idx),2048,4,in.outputs.size());
         auto* out=b.observe(b.hc_mix(x,"output_hc",true).first,"result_norm");
-        result->output=b.observe(b.mm("output.weight",out),"result_output"); check(b.graph->output(result->output));
+        const bool zh=in.decode && model->options.count("decode_vocab") && model->options.at("decode_vocab")=="zh";
+        auto* projection=zh?fusion::chinese_head(c,b.weight("output.weight"),out):b.mm("output.weight",out);
+        result->output=b.observe(projection,"result_output"); check(b.graph->output(result->output));
         if(r.greedy || in.decode) result->greedy=take(append_greedy(*b.graph,result->output));
         result->plan=take(exec::build_plan(b.graph));
         check(result->plan->set_inputs("outputs",in.outputs.data(),in.outputs.size()*sizeof(int32_t)));
         run(b,*result->plan,{});
         if(!traced.empty()) {
             std::ofstream trace(std::filesystem::u8path(r.route_trace),std::ios::app);
-            trace<<"{\"position\":"<<in.e<<",\"source_position\":"<<(pred && pred->sequential?state->position:-1)<<",\"top_k\":8,\"layers\":[";
+            trace<<"{\"position\":"<<in.e<<",\"source_position\":"<<(pred && pred->sequential?state->position:-1)<<",\"top_k\":"<<top<<",\"layers\":[";
             for(size_t l=0;l<traced.size();++l) {
                 if(l) trace<<',';
                 trace<<"{\"layer\":"<<l;
@@ -363,6 +415,13 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
             trace<<"]}\n"; if(!trace) throw Error{ErrorCategory::backend_error,"Cannot write Qwen4 route trace"};
         }
         if(pred) pred->commit();
+        if(prompt) {
+            prompt->next=in.e+in.n;
+            if(!in.decode) {
+                states.remove("aux.qwen4_prompt_experts");
+                check(states.put("aux.qwen4_prompt_experts",prompt));
+            }
+        }
         result->timing=timing.finish(); return std::unique_ptr<ForwardResult>(std::move(result));
     } catch(const Error& err) {
         finish_pending_weights(model,states,FinishReason::failure);

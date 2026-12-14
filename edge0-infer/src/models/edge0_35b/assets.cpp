@@ -532,6 +532,26 @@ public:
                               {"tensor_parallel",{"off","head","dense","experts","auto"},"off"}};
         if(tp!="off") result.configuration.push_back({"tp_threads",{},"auto"});
         if(tp=="auto") result.configuration.push_back({"tp_select",{},""});
+        if(opts.count("decode_experts")) {
+            const auto k=parse_count(opts.at("decode_experts"));
+            if(!k || k.value()<1 || k.value()>8 || !slots || routing!="actual" || tp!="off")
+                return Error{ErrorCategory::invalid_argument,"decode_experts=1..8 needs slots, actual routing and tensor_parallel=off"};
+            result.configuration.push_back({"decode_experts",{},"8"});
+        }
+        if(opts.count("prompt_experts")) {
+            const auto cap=parse_count(opts.at("prompt_experts"));
+            const auto slots_n=parse_count(opts.count("expert_slots")?opts.at("expert_slots"):"32");
+            if(!slots || routing!="actual" || tp!="off" || !cap || !slots_n ||
+               cap.value()<8 || cap.value()>slots_n.value())
+                return Error{ErrorCategory::invalid_argument,"prompt_experts=8..expert_slots needs slots, actual routing and tensor_parallel=off"};
+            result.configuration.push_back({"prompt_experts",{},"32"});
+        }
+        if(opts.count("decode_vocab")) {
+            if(!slots || routing!="actual" || tp!="off" || assets.count("lora") ||
+               (opts.at("decode_vocab")!="full" && opts.at("decode_vocab")!="zh"))
+                return Error{ErrorCategory::invalid_argument,"decode_vocab=zh requires slots, actual routing, no LoRA and tensor_parallel=off"};
+            result.configuration.push_back({"decode_vocab",{"full","zh"},"full"});
+        }
         if(routing=="learned") {
             auto limit=parse_count(opts.count("prefetch_k")?opts.at("prefetch_k"):"2");
             if(!limit || limit.value()<1 || limit.value()>8)

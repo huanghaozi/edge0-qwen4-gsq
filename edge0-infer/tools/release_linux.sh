@@ -50,6 +50,9 @@ package() {
     "$pkg/n2.sh" --dry-run
     "$pkg/n2.sh" sync --dry-run
     "$pkg/tablet.sh" --dry-run
+    "$pkg/tablet.sh" turbo --dry-run
+    "$pkg/tablet.sh" turbo-profile --perf --dry-run
+    "$pkg/tablet.sh" turbo-quality --dry-run
     python3 -B -S -m unittest discover -s "$pkg/tools/validation" -p 'test_tablet*.py' -q
     python3 -B -S -m unittest discover -s "$pkg/tools/validation" -p 'test_n2*.py' -q
     python3 -B -S -m unittest discover -s "$pkg/tools/validation" -p 'test_fusion*.py' -q

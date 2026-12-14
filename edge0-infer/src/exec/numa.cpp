@@ -174,8 +174,14 @@ NumaLane::NumaLane() : impl_(new Impl) {}
 Result<std::shared_ptr<NumaWorkspace>> NumaLane::allocate_graph(Budget& budget, const std::string& device,
                                                               ggml_cgraph* graph, ggml_gallocr_t& out) {
     std::call_once(impl_->init_cache, [&] { impl_->cache = std::make_shared<Budget::WorkspaceCache>(budget); });
+    return allocate_cached_graph(budget,device,graph,out,buffer_type(),impl_->cache,this);
+}
+
+Result<std::shared_ptr<NumaWorkspace>> allocate_cached_graph(Budget& budget, const std::string& device,
+    ggml_cgraph* graph, ggml_gallocr_t& out, ggml_backend_buffer_type_t type,
+    const std::shared_ptr<Budget::WorkspaceCache>& cache, const NumaLane* lane) {
     auto lease = std::make_shared<NumaWorkspace>();
-    lease->type = impl_->type;
+    lease->type = *type;
     lease->type.context = lease.get();
     lease->type.iface.alloc_buffer = NumaWorkspace::borrow;
     std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> allocator(
@@ -185,21 +191,21 @@ Result<std::shared_ptr<NumaWorkspace>> NumaLane::allocate_graph(Budget& budget, 
     if (bytes) {
         static const long page = sysconf(_SC_PAGESIZE);
         if (page <= 0 || bytes > std::numeric_limits<std::size_t>::max() - (page - 1))
-            return Error{ErrorCategory::backend_error, "Strict NUMA: invalid workspace size"};
+            return Error{ErrorCategory::backend_error, "Invalid CPU workspace size"};
         bytes = (bytes + page - 1) / page * page;
-        lease->storage = impl_->cache->take(budget, bytes);
+        lease->storage = cache->take(budget, bytes);
         if (!lease->storage.buffer) {
             auto charge = budget.reserve(bytes, Purpose::workspace, device);
             if (!charge) return charge.error();
             lease->storage.charge = charge.value();
-            auto buffer = ggml_backend_buft_alloc_buffer(buffer_type(), bytes);
-            if (!buffer) return allocation_error();
+            auto buffer = ggml_backend_buft_alloc_buffer(type, bytes);
+            if (!buffer) return lane ? lane->allocation_error() : Error{ErrorCategory::backend_error, "CPU workspace allocation failed"};
             lease->storage.buffer = {buffer, [](void* p) { ggml_backend_buffer_free(static_cast<ggml_backend_buffer_t>(p)); }};
         }
     }
     if (!ggml_gallocr_reserve(allocator.get(), graph) || !ggml_gallocr_alloc_graph(allocator.get(), graph))
-        return Error{ErrorCategory::backend_error, "Strict NUMA: graph workspace binding failed"};
-    lease->cache = impl_->cache;
+        return Error{ErrorCategory::backend_error, "CPU graph workspace binding failed"};
+    lease->cache = cache;
     out = allocator.release();
     return lease;
 }

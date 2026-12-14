@@ -393,10 +393,13 @@ struct Builder {
     }
     // llama.cpp 7ab4ee7 src/llama-graph.cpp: build_moe_ffn;
     // src/models/qwen3next.cpp: graph::build_layer_ffn.
-    std::pair<ggml_tensor*,ggml_tensor*> route(ggml_tensor* x,int layer) {
+    std::pair<ggml_tensor*,ggml_tensor*> route(ggml_tensor* x,int layer, int64_t limit=0,ggml_tensor* bias=nullptr) {
         const auto prefix="blk."+std::to_string(layer)+".";
-        const auto experts=p("n_expert"),top=p("top_k");
-        auto* probs=observe(ggml_soft_max(c,mm(prefix+"ffn_gate_inp.weight",x)),"ffn_moe_probs",layer);
+        const auto experts=p("n_expert");
+        const auto top=limit?limit:p("top_k");
+        auto* logits=mm(prefix+"ffn_gate_inp.weight",x);
+        if(bias) logits=ggml_add(c,logits,bias);
+        auto* probs=observe(ggml_soft_max(c,logits),"ffn_moe_probs",layer);
         auto* ids=observe(ggml_argsort_top_k(c,probs,int(top)),"ffn_moe_topk",layer);
         if(!request.route_trace.empty()) trace_routes.emplace_back(layer,ggml_cont(c,ids));
         auto* weights=ggml_reshape_2d(c,ggml_get_rows(c,ggml_reshape_3d(c,probs,1,experts,n),ids),top,n);
@@ -433,8 +436,9 @@ struct Builder {
     }
     ggml_tensor* ffn(ggml_tensor* x,int layer,ggml_tensor* ids=nullptr,ggml_tensor* weights=nullptr) {
         const auto prefix="blk."+std::to_string(layer)+".";
-        const auto top=p("top_k"),embedding=p("n_embd");
+        const auto embedding=p("n_embd");
         if (!ids) { auto routing=route(x,layer); ids=routing.first; weights=routing.second; }
+        const auto top=ids->ne[0];
         auto* input=ggml_reshape_3d(c,x,embedding,1,n);
         ggml_tensor *gate, *up;
         if (model->numa && n==1 && request.phase==exec::Phase::decode &&

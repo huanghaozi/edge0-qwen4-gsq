@@ -32,6 +32,8 @@ struct Backend {
     bool busy = false, failed = false;
     ggml_backend_t handle() const { return facility->handle(); }
     std::function<bool(ggml_backend_t, ggml_cgraph*)> confirm = platform::confirm_completion;
+    std::once_flag init_decode_workspace;
+    std::shared_ptr<Budget::WorkspaceCache> decode_workspace;
 };
 enum class Phase { prefill, decode };
 struct TransferRange { std::size_t offset = 0, bytes = 0; };

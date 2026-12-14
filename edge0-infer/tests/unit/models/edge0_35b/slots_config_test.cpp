@@ -15,6 +15,11 @@ int main(int argc,char** argv) {
         const auto& qwen=models::edge0_35b::qwen4_adapter();
         auto assets=fixture::metadata(2,16,2);
         for(const model::ModelOptions& options:std::vector<model::ModelOptions>{
+            {{"decode_experts","4"}},{{"experts","slots"},{"decode_experts","0"}},
+            {{"experts","slots"},{"decode_experts","9"}},
+            {{"experts","slots"},{"prompt_experts","33"}},{{"experts","slots"},{"prompt_experts","7"}},
+            {{"experts","slots"},{"decode_vocab","bad"}},
+            {{"experts","slots"},{"routing","learned"},{"decode_experts","4"}},
             {{"tensor_parallel","bad"}},{{"tensor_parallel","dense"},{"numa_split","off"}},
             {{"tensor_parallel","head"},{"numa_split","0:0:20"}},{{"tensor_parallel","dense"},{"numa_split","0:1:40"}},
             {{"slot_policy","scan"}},{{"experts","slots"},{"slot_policy","bad"}},
@@ -29,6 +34,28 @@ int main(int argc,char** argv) {
             assets["base"].tensors[name]={name,"base","dummy","f32",{1,1,256,1},{4,4,4,1024},0,1024};
         }
         model::ModelOptions opts{{"experts","slots"},{"routing","learned"}};
+        auto no_lora=assets;
+        no_lora.erase("lora");
+        CHECK(qwen.describe_weight_storage(no_lora,{{"experts","slots"},{"expert_slots","96"},
+            {"prompt_experts","96"},{"decode_experts","4"},{"decode_vocab","zh"}}));
+        {
+            session::StateStore s;
+            using namespace models::edge0_35b;
+            CHECK(!s.put("aux.checkpoint",std::make_shared<CheckpointState>()));
+            CHECK(!s.put("aux.block_snapshot",std::make_shared<CheckpointState>()));
+            auto first=std::make_shared<PromptExperts>();
+            first->next=32;
+            CHECK(!s.put("aux.qwen4_prompt_experts",first));
+            CHECK(!save_state(s));
+            first->next=48;
+            CHECK(!copy_block_snapshot(s,false));
+            s.remove("aux.qwen4_prompt_experts");
+            CHECK(!s.put("aux.qwen4_prompt_experts",std::make_shared<PromptExperts>()));
+            CHECK(!restore_state(s));
+            CHECK(take(s.get<PromptExperts>("aux.qwen4_prompt_experts"))==first && first->next==32);
+            CHECK(!copy_block_snapshot(s,true) && first->next==48);
+            CHECK(!restore_state(s) && first->next==32);
+        }
         auto defaults=take(qwen.describe_weight_storage(assets,opts));
         CHECK(defaults.pools.size()==40);
         CHECK(std::any_of(defaults.configuration.begin(),defaults.configuration.end(),[](const auto& item) {
@@ -43,6 +70,7 @@ int main(int argc,char** argv) {
                                     "blk.39.hc_ffn_down_inject.weight","output_hc_up.weight","blk.40.attn_q.weight"})
             assets["base"].tensors[name]={name,"base","dummy","q8_0",{64,6,1,1},{34,68,408,408},128,408,32};
         CHECK(qwen.describe_weight_storage(assets,{{"tensor_parallel","head"}}));
+        CHECK(!qwen.describe_weight_storage(assets,{{"experts","slots"},{"prompt_experts","12"},{"tensor_parallel","experts"}}));
         CHECK(!qwen.describe_weight_storage(assets,{{"tensor_parallel","experts"}}));
         CHECK(qwen.describe_weight_storage(assets,{{"tensor_parallel","experts"},{"experts","slots"},{"tp_threads","8"}}));
         CHECK(!qwen.describe_weight_storage(assets,{{"tp_threads","8"}}));

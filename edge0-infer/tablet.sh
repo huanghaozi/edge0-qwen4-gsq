@@ -8,4 +8,7 @@ if [[ ${1:-} == neon ]]; then
     exec "$check" 180
 fi
 export EDGE0_TMPDIR=${EDGE0_TMPDIR:-/var/tmp}
+case ${1:-} in
+    turbo|turbo-*) exec python3 -X utf8 -B "$root/tools/validation/tablet_turbo.py" "$@" ;;
+esac
 exec bash "$root/tools/gsq.sh" tablet "$@"

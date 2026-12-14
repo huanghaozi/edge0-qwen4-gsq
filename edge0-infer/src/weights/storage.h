@@ -99,6 +99,9 @@ public:
     explicit Weights(exec::Budget budget, std::size_t threads = 4, bool strict_numa = false);
     static std::size_t model_loader_threads(bool strict_numa);
     Result<std::shared_ptr<platform::ReadFile>> indexed_rows(const std::string& path);
+    exec::Status read_scattered(const std::shared_ptr<platform::ReadFile>& file,
+        const platform::FileIdentity& identity, const std::uint64_t* offsets, std::size_t count,
+        unsigned char* destination, std::size_t row_bytes);
 private:
     std::mutex row_mutex_;
     std::string row_path_;

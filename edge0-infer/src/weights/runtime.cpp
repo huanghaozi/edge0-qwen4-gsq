@@ -117,6 +117,35 @@ Result<std::shared_ptr<platform::ReadFile>> Weights::indexed_rows(const std::str
     return row_file_;
 }
 
+exec::Status Weights::read_scattered(const std::shared_ptr<platform::ReadFile>& file,
+    const platform::FileIdentity& identity, const std::uint64_t* offsets, std::size_t count,
+    unsigned char* destination, std::size_t row_bytes) {
+    if (!file || !offsets || !destination || !count || !row_bytes || count > SIZE_MAX / row_bytes)
+        return invalid("Invalid scattered weight read");
+    LoaderLane* lane;
+    {
+        std::lock_guard<std::mutex> lock(setup_mutex_);
+        lane = loaders_[0].get();
+        if (strict_numa_ || !lane) return invalid("Scattered reads require an initialized single CPU loader");
+    }
+    std::list<LoaderLane::Job> jobs;
+    std::vector<std::future<exec::Status>> results;
+    results.reserve(count);
+    for (std::size_t j = 0; j < count; ++j) {
+        auto task = std::make_shared<std::packaged_task<exec::Status()>>(
+            [file, identity, offset=offsets[j], dst=destination+j*row_bytes, row_bytes] {
+                return file->read_exact(offset, dst, row_bytes, &identity);
+            });
+        results.emplace_back(task->get_future());
+        jobs.push_back({nullptr, [task] { (*task)(); }});
+    }
+    lane->submit(Priority::urgent, std::move(jobs));
+    // Join ALL writes before propagating an error or exception to the slab owner.
+    for (auto& result : results) result.wait();
+    for (auto& result : results) if (auto error = result.get()) return error;
+    return {};
+}
+
 std::size_t Weights::model_loader_threads(bool strict_numa) {
 #ifdef __linux__
     if (strict_numa) {

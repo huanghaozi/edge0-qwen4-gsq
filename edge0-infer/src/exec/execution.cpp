@@ -3,6 +3,7 @@
 #include "exec/numa.h"
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <unordered_set>
 
@@ -322,6 +323,19 @@ Result<std::shared_ptr<Plan>> build_plan(const std::shared_ptr<Graph>& graph,
         auto lease = graph->numa_->allocate_graph(graph->budget_, buffer_device(type), graph->graph_, plan->allocator_);
         if (!lease) return lease.error();
         plan->numa_workspace_ = lease.value();
+#if defined(__linux__) && !defined(__ANDROID__)
+    } else if (const auto* flag=std::getenv("EDGE0_GSQ_WORKSPACE");
+               flag && flag[0]=='1' && !flag[1] && graph->phase()==Phase::decode && graph->token_count_==1 &&
+               type==ggml_backend_cpu_buffer_type()) {
+        auto& cpu=*graph->backend_;
+        std::call_once(cpu.init_decode_workspace,[&] {
+            cpu.decode_workspace=std::make_shared<Budget::WorkspaceCache>(graph->budget_);
+        });
+        auto lease=allocate_cached_graph(graph->budget_,buffer_device(type),graph->graph_,plan->allocator_,
+                                         type,cpu.decode_workspace,nullptr);
+        if (!lease) return lease.error();
+        plan->numa_workspace_=lease.value();
+#endif
     } else {
         plan->allocator_ = ggml_gallocr_new(type);
         std::size_t bytes = 0;

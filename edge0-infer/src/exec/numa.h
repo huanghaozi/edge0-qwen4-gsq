@@ -18,6 +18,11 @@ ggml_tensor* parallel_mm(ggml_context*, ggml_tensor* left, ggml_tensor* right, g
                          const std::shared_ptr<NumaSplit>&, ggml_tensor* slots=nullptr);
 class RowWorkers;
 
+#if defined(__linux__) && !defined(__ANDROID__)
+Result<std::shared_ptr<NumaWorkspace>> allocate_cached_graph(Budget&, const std::string&, ggml_cgraph*,
+    ggml_gallocr_t&, ggml_backend_buffer_type_t, const std::shared_ptr<Budget::WorkspaceCache>&, const NumaLane*);
+#endif
+
 class NumaLane {
 public:
     ~NumaLane();
