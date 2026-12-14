@@ -7,6 +7,7 @@
 #include <string>
 
 namespace edge0::platform {
+void advise_read(const void* first, std::size_t bytes);
 // Allocation is synchronous. The resulting CPU buffer owns its view independently.
 class MappedSource {
 public:

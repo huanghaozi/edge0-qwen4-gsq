@@ -1,8 +1,14 @@
 #include "weights/expert_history.h"
 #include "platform/memory.h"
+#include "platform/mapping.h"
 #include "ggml-backend.h"
 
 namespace edge0::weights {
+void advise_host_expert(const ggml_tensor* bank,std::int32_t expert) {
+    if (!bank || !bank->data || !bank->buffer || !ggml_backend_buffer_is_host(bank->buffer) ||
+        expert<0 || expert>=bank->ne[2] || bank->ne[3]!=1 || !ggml_is_contiguous(bank)) return;
+    platform::advise_read(static_cast<const char*>(bank->data)+std::size_t(expert)*bank->nb[2],bank->nb[2]);
+}
 void ExpertHistory::observe(std::size_t index, std::int64_t pos, const std::int32_t* ids, std::size_t count) {
     if(index>=layers_.size()) return;
     auto& layer=layers_[index];

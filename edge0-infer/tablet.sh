@@ -9,6 +9,8 @@ if [[ ${1:-} == neon ]]; then
 fi
 export EDGE0_TMPDIR=${EDGE0_TMPDIR:-/var/tmp}
 case ${1:-} in
+    ple-q8) shift; exec python3 -X utf8 -B "$root/tools/assets/ple_q8.py" --model "${MODEL:-/storage/models/gsq}" "$@" ;;
+    full|full-*) exec python3 -X utf8 -B "$root/tools/validation/tablet_full.py" "$@" ;;
     turbo|turbo-*) exec python3 -X utf8 -B "$root/tools/validation/tablet_turbo.py" "$@" ;;
 esac
 exec bash "$root/tools/gsq.sh" tablet "$@"

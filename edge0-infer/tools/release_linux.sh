@@ -25,10 +25,13 @@ package() {
     mkdir -p "$pkg"/{bin,tools/assets,tests/fixtures/bench,licenses}
     cp "$dir/bin/"{edge0-infer,edge0-matrix-bench} "$pkg/bin/"
     cp "$dir/bin/moe_test_qwen4_fusion" "$pkg/bin/fusion-check"
+    local march=x86-64-v3
+    if [[ $arch == aarch64 ]]; then march=armv8.2-a+dotprod+fp16; fi
+    "${CC:-cc}" -std=c11 -O3 -march="$march" "$root/tools/ple_q8.c" -lm -o "$pkg/bin/ple-q8"
     if [[ -f $dir/neon-check ]]; then cp "$dir/neon-check" "$pkg/bin/"; fi
     if [[ -f $dir/dot-check ]]; then cp "$dir/dot-check" "$dir/policy-check" "$pkg/bin/"; fi
     cp "$root/tools/"{gsq.sh,gsq_env.sh,gsq_single_node.py,qwen4_bench.py,fetch_gsq.py} "$pkg/tools/"
-    cp "$root/tools/assets/"{qwen4_gsq,asset_common,check_assets,format_gguf}.py "$pkg/tools/assets/"
+    cp "$root/tools/assets/"{qwen4_gsq,asset_common,check_assets,format_gguf,ple_q8}.py "$pkg/tools/assets/"
     cp -R "$root/tools/validation" "$pkg/tools/"
     cp "$root/tests/fixtures/bench/library-report-prompt-head.txt" "$pkg/tests/fixtures/bench/"
     cp "$root/../"{README.md,LICENSE,NOTICE} "$pkg/"
@@ -53,6 +56,9 @@ package() {
     "$pkg/tablet.sh" turbo --dry-run
     "$pkg/tablet.sh" turbo-profile --perf --dry-run
     "$pkg/tablet.sh" turbo-quality --dry-run
+    "$pkg/tablet.sh" full --dry-run
+    "$pkg/tablet.sh" full-profile --perf --dry-run
+    "$pkg/tablet.sh" ple-q8 --dry-run
     python3 -B -S -m unittest discover -s "$pkg/tools/validation" -p 'test_tablet*.py' -q
     python3 -B -S -m unittest discover -s "$pkg/tools/validation" -p 'test_n2*.py' -q
     python3 -B -S -m unittest discover -s "$pkg/tools/validation" -p 'test_fusion*.py' -q

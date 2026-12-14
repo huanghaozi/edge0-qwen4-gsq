@@ -50,4 +50,5 @@ private:
 // incompatible projections are skipped rather than read back to the CPU.
 std::size_t hint_host_expert(const std::array<ggml_tensor*,3>& projections,
                              std::int32_t expert,std::size_t budget);
+void advise_host_expert(const ggml_tensor* bank,std::int32_t expert);
 }

@@ -15,6 +15,19 @@
 #endif
 
 namespace edge0::platform {
+void advise_read(const void* first, std::size_t bytes) {
+#if defined(__linux__)
+    static const long page=sysconf(_SC_PAGESIZE);
+    if (!first || !bytes || page<=0) return;
+    const auto address=reinterpret_cast<std::uintptr_t>(first);
+    const auto prefix=address%static_cast<std::uintptr_t>(page);
+    if (bytes<=std::numeric_limits<std::size_t>::max()-prefix)
+        (void)madvise(reinterpret_cast<void*>(address-prefix),bytes+prefix,MADV_WILLNEED);
+#else
+    (void)first;
+    (void)bytes;
+#endif
+}
 namespace {
 struct FileView {
     void* base = nullptr;

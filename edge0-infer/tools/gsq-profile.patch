@@ -1,6 +1,6 @@
 --- a/third_party/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/third_party/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -478,6 +478,48 @@
+@@ -478,6 +478,50 @@
  #endif
 
 +#ifndef GGML_GSQ_PROFILE
@@ -16,6 +16,8 @@
 +
 +#if defined(GGML_GSQ_NEON)
 +extern void gsq_iq3_neon(int, float *, size_t, const void *, size_t, const void *, size_t, int);
++extern void gsq_q8_four(int, float *, const void *, size_t, const void *);
++extern void gsq_iq4_neon(int, float *, size_t, const void *, size_t, const void *, size_t, int);
 +extern void gsq_q5_neon(int, float *, size_t, const void *, size_t, const void *, size_t, int);
 +#endif
 +static int gsq_mode;
@@ -49,7 +51,7 @@
 +#endif
      ggml_mutex_t mutex;       // mutex for cond.var
      ggml_cond_t  cond;        // cond.var for waiting for new work
-@@ -594,8 +636,38 @@
+@@ -594,8 +638,38 @@
          // exit barrier (full seq-cst fence)
          atomic_fetch_add_explicit(&tp->n_barrier_passed, 1, memory_order_seq_cst);
 +#if GGML_GSQ_PROFILE
@@ -89,7 +91,7 @@
 +    // wait for other threads (also the fallback if futex is unavailable)
      while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
          ggml_thread_cpu_relax();
-@@ -609,4 +681,11 @@
+@@ -609,4 +683,11 @@
      atomic_thread_fence(memory_order_seq_cst);
      #endif
 +#if GGML_GSQ_PROFILE
@@ -101,7 +103,7 @@
 +#endif
  #endif
  }
-@@ -1180,5 +1259,11 @@
+@@ -1180,5 +1261,11 @@
      const bool src1_cont = ggml_is_contiguous(src1);
 
 -    ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
@@ -114,7 +116,7 @@
 +#endif
      enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
 
-@@ -1253,4 +1338,37 @@
+@@ -1253,4 +1340,46 @@
  }
 
 +#if GGML_GSQ_PROFILE
@@ -135,6 +137,7 @@
 +    ggml_vec_dot_t dot = type_traits_cpu[w->type].vec_dot;
 +#if defined(GGML_GSQ_NEON)
 +    if (params->threadpool->gsq_neon && w->type == GGML_TYPE_Q5_K) dot = gsq_q5_neon;
++    if (params->threadpool->gsq_neon && w->type == GGML_TYPE_IQ4_XS) dot = gsq_iq4_neon;
 +#endif
 +    _Alignas(64) unsigned char q[10240];
 +    const void * input = x->data;
@@ -143,7 +146,15 @@
 +        type_traits_cpu[qtype].from_float(x->data, q, k);
 +        input = q;
 +    }
-+    for (int r = first; r < stop; ++r) {
++    int r = first;
++#if defined(GGML_GSQ_NEON)
++    if (params->threadpool->gsq_neon && w->type == GGML_TYPE_Q8_0 && k % 64 == 0) {
++        for (; r+4 <= stop; r += 4) {
++            gsq_q8_four(k, (float *)dst->data + r, (const char *)w->data+r*w->nb[1], w->nb[1], input);
++        }
++    }
++#endif
++    for (; r < stop; ++r) {
 +        dot(k, (float *)dst->data + r, 0, (const char *)w->data + r*w->nb[1], 0, input, 0, 1);
 +    }
 +    if (gsq_mode == 3 && !params->ith) ++gsq_local.matvec;
@@ -152,7 +163,7 @@
 +
  void ggml_compute_forward_mul_mat(
          const struct ggml_compute_params * params,
-@@ -1290,4 +1408,14 @@
+@@ -1290,4 +1419,14 @@
      GGML_ASSERT(nb2 <= nb3);
 
 +#if GGML_GSQ_PROFILE
@@ -167,7 +178,7 @@
 +#endif
      // nb01 >= nb00 - src0 is not transposed
      //   compute by src0 rows
-@@ -1548,4 +1676,40 @@
+@@ -1548,4 +1687,40 @@
  }
 
 +#if GGML_GSQ_PROFILE
@@ -208,7 +219,7 @@
 +
  static void ggml_compute_forward_mul_mat_id(
          const struct ggml_compute_params * params,
-@@ -1581,4 +1745,16 @@
+@@ -1581,4 +1756,16 @@
      const int n_ids = ids->ne[0]; // n_expert_used
      const int n_as  = ne02;       // n_expert
 +
@@ -225,7 +236,7 @@
 +#endif
 
      void * wdata_cur = params->wdata;
-@@ -3107,4 +3283,136 @@
+@@ -3107,4 +3294,136 @@
  }
 
 +#if GGML_GSQ_PROFILE
@@ -320,7 +331,7 @@
 +            case GGML_OP_ADD: case GGML_OP_MUL: case GGML_OP_SUB: case GGML_OP_DIV:
 +            case GGML_OP_SCALE: case GGML_OP_UNARY: case GGML_OP_GLU: case GGML_OP_CPY:
 +            case GGML_OP_CONT: case GGML_OP_DUP: case GGML_OP_GET_ROWS: case GGML_OP_REPEAT:
-+            case GGML_OP_CONCAT: case GGML_OP_ARGSORT: case GGML_OP_SUM_ROWS:
++            case GGML_OP_CONCAT: case GGML_OP_ARGSORT: case GGML_OP_SUM_ROWS: case GGML_OP_CLAMP:
 +                break;
 +            default: return last;
 +        }
@@ -362,7 +373,7 @@
 +
  static thread_ret_t ggml_graph_compute_thread(void * data) {
      struct ggml_compute_state * state = (struct ggml_compute_state *) data;
-@@ -3135,4 +3443,15 @@
+@@ -3135,4 +3454,15 @@
  #endif
 
 +#if GGML_GSQ_PROFILE
@@ -378,7 +389,7 @@
 +
      for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
          struct ggml_tensor * node = cgraph->nodes[node_n];
-@@ -3147,12 +3466,44 @@
+@@ -3147,12 +3477,44 @@
          }
 
 +#if GGML_GSQ_PROFILE
@@ -429,7 +440,7 @@
 +#endif
 
          if (state->ith == 0 && cplan->abort_callback &&
-@@ -3162,6 +3513,15 @@
+@@ -3162,6 +3524,15 @@
          }
 
 +#if GGML_GSQ_PROFILE
@@ -445,7 +456,7 @@
 +#endif
          }
      }
-@@ -3174,4 +3534,21 @@
+@@ -3174,4 +3545,21 @@
 
      ggml_barrier(state->threadpool);
 +#if GGML_GSQ_PROFILE
@@ -467,7 +478,7 @@
 +#endif
 
  #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
-@@ -3333,4 +3710,33 @@
+@@ -3333,4 +3721,33 @@
          threadpool->n_barrier        = 0;
          threadpool->n_barrier_passed = 0;
 +#if GGML_GSQ_PROFILE
@@ -501,7 +512,7 @@
 +#endif
          threadpool->current_chunk    = 0;
          threadpool->stop             = false;
-@@ -3372,5 +3778,25 @@
+@@ -3372,5 +3789,25 @@
      int32_t cpumask_iter = 0;
 
 +#if GGML_GSQ_PROFILE
@@ -527,7 +538,7 @@
 +#endif
          ggml_thread_cpumask_next(tpp->cpumask, workers[j].cpumask, tpp->strict_cpu, &cpumask_iter);
 
-@@ -3425,4 +3851,21 @@
+@@ -3425,4 +3862,21 @@
      }
 
 +#if GGML_GSQ_PROFILE
@@ -549,7 +560,7 @@
 +#endif
  #ifdef GGML_USE_OPENMP
      if (n_threads > 1) {
-@@ -3455,4 +3898,15 @@
+@@ -3455,4 +3909,15 @@
      }
 
 +#if GGML_GSQ_PROFILE
@@ -565,7 +576,7 @@
 +#endif
      // Kick all threads to start the new graph
      ggml_graph_compute_kickoff(threadpool, n_threads);
-@@ -3460,8 +3914,16 @@
+@@ -3460,8 +3925,16 @@
      // This is a work thread too
      ggml_graph_compute_thread(&threadpool->workers[0]);
 +#if GGML_GSQ_PROFILE
@@ -582,7 +593,7 @@
 +#endif
 
      enum ggml_status ret = threadpool->ec;
-@@ -3937,4 +4399,12 @@
+@@ -3937,4 +4410,12 @@
              ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
          }
 +#if GGML_GSQ_PROFILE

@@ -66,17 +66,17 @@ def replay(tokens):
     return dict(tokens=prompt+generated[:-1], blocks=blocks)
 
 
-def alignment(reference, forced):
+def alignment(reference, forced, same_prefill=True):
     # Replay returns one logit row and greedy token per block, including
     # the non-sampled prompt prefix. Exclude BOTH prefill rows from scoring.
-    if len(forced) != len(reference)+1 or forced[1] != reference[0]:
+    if len(forced) != len(reference)+1 or (same_prefill and forced[1] != reference[0]):
         raise ValueError('回放位置或预填充首词不匹配')
     return sum(a == b for a, b in zip(reference[1:], forced[2:])), len(reference)-1
 
 
-def quality_rows(reference, folder):
+def quality_rows(reference, folder, same_prefill=True):
     forced = json.loads((folder / 'tokens.json').read_bytes())
-    matched, total = alignment(reference, forced['generated'])
+    matched, total = alignment(reference, forced['generated'], same_prefill)
     width = 248320
     if forced['logits_shape'] != [total+2, width]:
         raise ValueError('回放 logits 形状不符')

@@ -251,6 +251,11 @@ struct Builder {
         const auto name="attn."+std::to_string(layer)+".idx";
         auto st=take(kv.storage(name)); take(graph->bind_states(st));
         auto* raw=mm(pre+"k_proj.weight",x);
+        if(rows) {
+            // Keep the index state valid even when every block is still visible.
+            take(graph->bind_state_write(st,ggml_set_rows(c,st->tensor(),raw,rows)));
+            return mask;
+        }
         auto dest=take(kv.write_range(c,name,request.step));
         auto* write=take(graph->bind_state_write(st,ggml_cpy(c,raw,dest.view)));
         const auto groups=(request.step.e+n)/4;
@@ -490,6 +495,21 @@ struct SegmentedPlan {
     std::array<std::array<std::shared_ptr<exec::StateStorage>,3>,2> transfer;
 };
 #include "models/edge0_35b/qwen4_slots.inc"
+// Submit the router's actual top-8 reads for all three projections before
+// starting gate. Hints may be ignored. Only the real GGUF rows are consumed.
+void advise_selected(ggml_tensor* out,int ith,int nth,void*) {
+    const auto* ids=static_cast<const int32_t*>(out->src[0]->data);
+    auto* selected=static_cast<int32_t*>(out->data);
+    for(int i=ith;i<8;i+=nth) {
+        const int32_t id=ids[i];
+        selected[i]=id;
+        for(int j=1;j<=3;++j) {
+            const auto* bank=out->src[j];
+            GGML_ASSERT(id>=0 && id<bank->ne[2]);
+            weights::advise_host_expert(bank,id);
+        }
+    }
+}
 Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model::LoadedModel>& model,
     const ForwardRequest& r,session::KVCache& kv,session::StateStore& states,exec::Budget& budget) {
     Timing timing(r);
@@ -530,16 +550,53 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
         std::shared_ptr<exec::StateStorage> residual;
         // Group verification rows like decode; leave ordinary prompt chunks cancellable per layer.
         const bool pair=n==2 && outputs.size()==2 && e>0;
+        const char* io=std::getenv("EDGE0_GSQ_ROUTE_IO");
+        const char* mapped=std::getenv("EDGE0_MAP_EXPERTS");
+        const bool advise=decode && io && io[0]=='1' && !io[1] && mapped && mapped[0]=='1' && !mapped[1];
+        const char* reuse_plan=std::getenv("EDGE0_GSQ_PLAN");
+        // Above 512 groups QSA adds a position-dependent top-k graph. The
+        // segmented builder handles that case, prefill and all debug modes.
+        const bool joined=reuse_plan && std::string(reuse_plan)=="1" && decode && n==1 && outputs.size()==1 &&
+            groups<=512 && !history && !cancel && !model->numa && !teacher.is_open() && !model->assets.indexes.count("lora") &&
+            r.observe.empty() && r.plan_mode==PlanMode::automatic && fuse==fusion::Mode::exact;
+        const std::string key=std::string("aux.qwen4_decode")+(advise?".io":"")+(r.route_trace.empty()?"":".trace");
+        result->persistent=joined;
         for(int first=0, end=0; first<40; first=end) {
-            end=(decode || pair) ? (first/4+1)*4 : first+1;
+            end=joined ? 40 : (decode || pair) ? (first/4+1)*4 : first+1;
             if(model->numa && first<int(model->numa->layout().split))
                 end=std::min(end,int(model->numa->layout().split));
             exec::NumaAllocation placement(model->numa,first);
             const bool attn=end%4==0;
-            auto graph=take(exec::create_graph(budget,backend,r.phase,1024*(end-first))); auto* c=graph->context(); check(graph->set_token_count(n));
+            std::shared_ptr<exec::StateStorage> next;
+            std::vector<std::pair<ggml_tensor*,ggml_tensor*>> examples;
+            auto seg=joined ? take(states.get<Segment>(key)) : nullptr;
+            if(seg) {
+                std::map<ggml_tensor*,std::int64_t> ranges;
+                for(auto* view:seg->ranges) ranges[view]=length;
+                auto reuse=exec::check_plan_reuse(*seg->plan,n,ranges);
+                if(reuse.decision==exec::ReuseDecision::unsupported) throw Error{ErrorCategory::unsupported,reuse.reason};
+                if(reuse.decision==exec::ReuseDecision::rebuild) {
+                    check(seg->plan->release_plan()); states.remove(key); seg.reset();
+                } else {
+                    for(const auto& entry:seg->weights) {
+                        const auto& weight=model->resident_on(backend).at(entry.first);
+                        auto v=take(model->weights.acquire_views(weight.storage,weight.binding,backend));
+                        check(seg->plan->bind_weights(v.tensor,v.use));
+                    }
+                    result->reused=true;
+                }
+            }
+            if(!seg) {
+            seg=std::make_shared<Segment>();
+            const size_t capacity=decode && fuse!=fusion::Mode::off && r.observe.empty() && !model->numa &&
+                !model->assets.indexes.count("lora") ? 384 : 1024;
+            auto graph=take(exec::create_graph(budget,backend,r.phase,capacity*(end-first))); auto* c=graph->context(); check(graph->set_token_count(n));
             auto* positions=attn?take(graph->input("positions",{GGML_TYPE_I32,{n}})):nullptr;
-            auto* causal=attn?take(graph->input("mask",{GGML_TYPE_F16,{length,n}})):nullptr;
+            const auto maximum=joined ? take(kv.history_length("attn.3.k",{0,kv.capacity()})) : length;
+            auto* input=attn?take(graph->input("mask",{GGML_TYPE_F16,{maximum,n}})):nullptr;
+            auto* causal=joined?ggml_view_2d(c,input,maximum,n,input->nb[1],0):input;
             Builder b{model,graph,c,r,kv,states,{}, {},n,float(d.numeric_parameters.at("qwen4exp.attention.layer_norm_rms_epsilon")),positions,causal,nullptr,{}, {}};
+            if(joined) b.rows=take(graph->input("rows",{GGML_TYPE_I64,{n}}));
             b.fuse=fuse;
             ggml_tensor* x;
             if(!first) {
@@ -547,8 +604,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
                 x=ggml_get_rows(c,b.weight("token_embd.weight"),tokens);
                 x=ggml_repeat_4d(c,ggml_reshape_3d(c,x,2048,1,n),2048,4,n,1);
             } else x=take(graph->bind_states(residual));
-            std::vector<std::pair<int,ggml_tensor*>> routes;
-            std::vector<std::pair<ggml_tensor*,ggml_tensor*>> examples;
+            auto& routes=seg->resident_routes;
             for(int l=first;l<end;++l) {
                 const auto pre="blk."+std::to_string(l)+".";
                 if(history && decode) {
@@ -560,6 +616,15 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
                 x=b.observe(b.hc_combine(x,(l+1)%4==0?b.attention(mix.first,l):b.delta(mix.first,l),mix.second),"attn_residual",l);
                 mix=b.hc_mix(x,pre+"hc_ffn");
                 auto route=b.route(mix.first,l);
+                // The CPU dispatch patch keys off an explicit phase marker.
+                // A mapped resident segment has no host-visible slot tensor.
+                if(l==first) ggml_set_name(route.second,decode?"gsq.decode":"gsq.prefill");
+                if(advise) {
+                    ggml_tensor* args[]={route.first,b.weight(pre+"ffn_gate_exps.weight"),
+                        b.weight(pre+"ffn_up_exps.weight"),b.weight(pre+"ffn_down_exps.weight")};
+                    route.first=ggml_custom_4d(c,GGML_TYPE_I32,8,1,1,1,args,4,advise_selected,8,nullptr);
+                    ggml_set_name(route.first,"gsq.route_io");
+                }
                 if(teacher.is_open()) {
                     auto* ids=ggml_cont(c,route.first);
                     check(graph->output(mix.first)); check(graph->output(ids));
@@ -570,7 +635,6 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
                 }
                 x=b.observe(b.hc_combine(x,b.ffn(mix.first,l,route.first,route.second),mix.second),"l_out",l);
             }
-            std::shared_ptr<exec::StateStorage> next;
             if(end==40) {
                 auto* flat=b.observe(ggml_reshape_2d(c,x,8192,n),"h_nextn");
                 auto* idx=take(graph->input("outputs",{GGML_TYPE_I32,{int64_t(outputs.size())}}));
@@ -582,7 +646,18 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
                 next=take(exec::allocate_state_storage(budget,backend,{GGML_TYPE_F32,{2048,4,n}},exec::Purpose::transfer));
                 check(graph->retain_output(x,next));
             }
-            auto plan=take(exec::build_plan(graph));
+            seg->plan=take(exec::build_plan(graph));
+            seg->output=result->output; seg->greedy=result->greedy;
+            seg->weights=std::move(b.bound); seg->updated=std::move(b.updated);
+            seg->ranges=std::move(b.ranges); seg->observed=std::move(b.observed);
+            if(joined) check(states.put(key,seg));
+            }
+            auto plan=seg->plan;
+            if(joined) {
+                result->output=seg->output; result->greedy=seg->greedy;
+                for(auto* view:seg->ranges) check(plan->set_valid_ranges(view,length));
+                check(plan->set_inputs("rows",&e,sizeof(e)));
+            }
             if(!first) check(plan->set_inputs("tokens",r.tokens.data(),n*sizeof(int32_t)));
             if(first<=1 && end>1) { check(plan->set_inputs("ple",embeddings.data(),embeddings.size()*sizeof(float))); check(plan->set_inputs("ple_last",last.data(),sizeof(last))); }
             if(attn) {
@@ -598,7 +673,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
             auto completed=take(plan->collect_completion()); timing.add(timing.values.submit_seconds,started); ++timing.values.segments;
             if(!completed.success || completed.writes_may_be_partial) throw Error{ErrorCategory::backend_error,"Qwen4 segment failed at layer "+std::to_string(first)};
             for(auto& w:completed.written) if(!next || w!=next->allocation) result->completed.written.push_back(w);
-            result->updated.insert(result->updated.end(),b.updated.begin(),b.updated.end()); result->registrations+=b.bound.size();
+            result->updated.insert(result->updated.end(),seg->updated.begin(),seg->updated.end()); result->registrations+=seg->weights.size();
             for(size_t j=0;j<examples.size();++j) {
                 const auto [input,ids]=examples[j];
                 const uint32_t hdr[]={uint32_t(first+j),uint32_t(n)};
@@ -610,12 +685,12 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
                 }
                 if(!teacher) throw Error{ErrorCategory::backend_error,"Cannot write teacher trace"};
             }
-            for(auto [l,ids]:routes) {
+            for(auto [l,ids]:seg->resident_routes) {
                 std::vector<int32_t> actual(8); check(plan->read_output(ids,actual.data(),0,8*sizeof(int32_t))); result->bytes_read+=8*sizeof(int32_t);
                 if(history) history->observe(l,e,actual.data(),actual.size());
                 if(!r.route_trace.empty()) traced.push_back(std::move(actual));
             }
-            for(auto& obs:b.observed) {
+            for(auto& obs:seg->observed) {
                 auto* v=obs.second; ObservedTensor o{obs.first,{v->type,{v->ne[0],v->ne[1],v->ne[2],v->ne[3]}},{}};
                 o.data.resize(ggml_nbytes(v)); check(plan->read_output(v,o.data.data(),0,o.data.size())); result->captured.push_back(std::move(o));
             }
