@@ -1,6 +1,7 @@
 #include "exec/numa.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <string_view>
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -17,6 +18,7 @@
 namespace edge0::exec {
 namespace {
 thread_local std::shared_ptr<NumaLane> active;
+thread_local std::shared_ptr<NumaLane> gate;
 Error unsupported(std::string why) { return {ErrorCategory::unsupported, "Strict NUMA: " + why}; }
 template<typename T> bool number(std::string_view s, T& value) {
     if (s.empty()) return false;
@@ -66,11 +68,14 @@ Result<NumaLayout> parse_numa_split(const std::string& text, std::size_t layers)
         return Error{ErrorCategory::invalid_argument,"numa_split expects auto, off or FIRST_NODE:SECOND_NODE:SPLIT with distinct nodes and 0 < SPLIT < layer count"};
     return layout;
 }
-NumaAllocation::NumaAllocation(const std::shared_ptr<NumaSplit>& split, std::size_t layer) : previous_(std::move(active)) {
+NumaAllocation::NumaAllocation(const std::shared_ptr<NumaSplit>& split, std::size_t layer, bool remote_gate)
+        : previous_(std::move(active)), previous_gate_(std::move(gate)) {
     active = split ? split->lanes_[layer >= split->layout_.split] : nullptr;
+    gate = split && remote_gate ? split->lanes_[layer < split->layout_.split] : nullptr;
 }
-NumaAllocation::~NumaAllocation() { active = std::move(previous_); }
+NumaAllocation::~NumaAllocation() { active = std::move(previous_); gate = std::move(previous_gate_); }
 const std::shared_ptr<NumaLane>& NumaAllocation::current() { return active; }
+const std::shared_ptr<NumaLane>& NumaAllocation::gate_lane() { return gate; }
 
 #if defined(__linux__) && !defined(__ANDROID__)
 namespace {
@@ -93,6 +98,8 @@ struct NumaWorkspace {
 };
 struct NumaLane::Impl {
     platform::NumaNode node;
+    bool pin=false;
+    int node_id=-1;
     int row_threads = 0;
     std::weak_ptr<Backend> owner;
     ggml_backend_buffer_type type{};
@@ -120,6 +127,12 @@ struct NumaLane::Impl {
     Status start(const std::shared_ptr<Backend>& backend, int id, const std::string& tp_threads) {
         owner = backend;
         if (auto why=node.discover(id); !why.empty()) return unsupported(why);
+        node_id=id;
+        if (const auto* flag=std::getenv("EDGE0_NUMA_PIN")) {
+            if (std::string_view(flag)!="0" && std::string_view(flag)!="1")
+                return unsupported("EDGE0_NUMA_PIN expects 0 or 1");
+            pin=flag[0]=='1';
+        }
         auto count = resolve_tp_threads(tp_threads, backend->facility->cpu_threads(), node.cpu_count());
         if (!count) return Error{count.error().category, count.error().message + " on NUMA node " + std::to_string(id)};
         row_threads = count.value();
@@ -148,6 +161,9 @@ struct NumaLane::Impl {
         auto& lane = *static_cast<Impl*>(buft->context);
         std::size_t bytes=0;
         auto* ptr=lane.node.allocate(size,bytes,alloc_failure);
+        return wrap(ptr,bytes);
+    }
+    static ggml_backend_buffer_t wrap(void* ptr, std::size_t bytes) {
         if (!ptr) return nullptr;
         auto* buffer=ggml_backend_cpu_buffer_from_ptr(ptr,bytes);
         buffer->iface.free_buffer=[](ggml_backend_buffer_t b){ platform::NumaNode::release(b->context,b->size); };
@@ -200,13 +216,14 @@ void NumaSplit::start_rows() {
                  layout_.first, lanes_[0]->impl_->row_threads, layout_.second, lanes_[1]->impl_->row_threads);
 }
 ggml_tensor* parallel_mm(ggml_context* ctx, ggml_tensor* a, ggml_tensor* b, ggml_tensor* x,
-                         const std::shared_ptr<NumaSplit>& split) {
+                         const std::shared_ptr<NumaSplit>& split, ggml_tensor* slots) {
     if (!split) return nullptr;
     try {
         std::call_once(split->start_rows_, &NumaSplit::start_rows, split.get());
     } catch (const std::system_error&) { return nullptr; }
       catch (const std::bad_alloc&) { return nullptr; }
-    return split->rows_ ? split->rows_->build(ctx, a, b, x) : nullptr;
+    if (!split->rows_) return nullptr;
+    return slots ? split->rows_->expert_pair(ctx,a,b,x,slots) : split->rows_->build(ctx,a,b,x);
 }
 #endif
 Status NumaLane::bind_loader_thread() const {
@@ -214,6 +231,11 @@ Status NumaLane::bind_loader_thread() const {
     return {};
 }
 ggml_backend_buffer_type_t NumaLane::buffer_type() const { return &impl_->type; }
+ggml_backend_buffer_t NumaLane::allocate_experts(std::size_t size, std::size_t prefix, const NumaLane& peer) const {
+    std::size_t bytes=0;
+    auto* ptr=impl_->node.allocate(size,bytes,alloc_failure,&peer.impl_->node,prefix);
+    return Impl::wrap(ptr,bytes);
+}
 Error NumaLane::allocation_error() const { return {ErrorCategory::backend_error,"Strict NUMA: " + (alloc_failure.empty() ? "workspace allocation failed" : alloc_failure)}; }
 bool NumaLane::matches(const std::shared_ptr<Backend>& b) const { return b == impl_->owner.lock(); }
 Result<ggml_status> NumaLane::compute(const Backend& logical, ggml_cgraph* graph, ggml_cgraph* empty) {
@@ -222,9 +244,13 @@ Result<ggml_status> NumaLane::compute(const Backend& logical, ggml_cgraph* graph
         auto& facility=impl_->facilities[threads];
         if (!facility) {
             // Newly created pthread workers inherit this dispatcher's affinity and memory policy.
-            auto made=platform::BackendFacility::create("CPU",{threads,threads});
+            auto cpus=impl_->pin ? impl_->node.worker_cpus(threads) : std::vector<int>{};
+            if (impl_->pin && cpus.empty()) return unsupported("Not enough CPUs for one pinned worker per thread");
+            auto made=platform::BackendFacility::create("CPU",{threads,threads},cpus);
             if (!made.first) return unsupported(made.second);
             facility=std::move(made.first);
+            if (impl_->pin) std::fprintf(stderr,"NUMA: pinned graph pool node %d threads=%d leader=%d\n",
+                                         impl_->node_id,threads,cpus.back());
         }
         auto status=ggml_backend_graph_compute_async(facility.handle(),graph);
         return logical.confirm(facility.handle(),empty) ? status : GGML_STATUS_FAILED;
@@ -238,13 +264,14 @@ Result<std::shared_ptr<NumaWorkspace>> NumaLane::allocate_graph(Budget&, const s
 }
 Status NumaLane::bind_loader_thread() const { return unsupported("requires Linux"); }
 ggml_backend_buffer_type_t NumaLane::buffer_type() const { return nullptr; }
+ggml_backend_buffer_t NumaLane::allocate_experts(std::size_t,std::size_t,const NumaLane&) const { return nullptr; }
 Error NumaLane::allocation_error() const { return unsupported("requires Linux"); }
 bool NumaLane::matches(const std::shared_ptr<Backend>&) const { return false; }
 Result<ggml_status> NumaLane::compute(const Backend&,ggml_cgraph*,ggml_cgraph*) { return allocation_error(); }
 #endif
 #if !defined(__linux__) || defined(__ANDROID__) || defined(EDGE0_NO_LINKED_CPU)
 ggml_tensor* parallel_mm(ggml_context*, ggml_tensor*, ggml_tensor*, ggml_tensor*,
-                         const std::shared_ptr<NumaSplit>&) { return nullptr; }
+                         const std::shared_ptr<NumaSplit>&, ggml_tensor*) { return nullptr; }
 #endif
 NumaLane::~NumaLane() = default;
 Result<std::shared_ptr<NumaSplit>> NumaSplit::create(const std::string& text,std::size_t layers,const Stages& stages) {

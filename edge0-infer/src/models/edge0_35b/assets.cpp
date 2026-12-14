@@ -503,7 +503,8 @@ public:
             }
         } else if(opts.count("tp_select")) return Error{ErrorCategory::invalid_argument,"tp_select requires tensor_parallel=auto"};
         if(tp!="off") {
-            if(tp!="head" && tp!="dense" && tp!="auto") return Error{ErrorCategory::invalid_argument,"tensor_parallel must be off, head, dense or auto"};
+            if(tp!="head" && tp!="dense" && tp!="auto" && tp!="experts")
+                return Error{ErrorCategory::invalid_argument,"tensor_parallel must be off, head, dense, experts or auto"};
             const auto numa=opts.count("numa_split")?opts.at("numa_split"):"auto";
             if(numa=="off")
                 return Error{ErrorCategory::invalid_argument,"tensor_parallel requires strict numa_split"};
@@ -516,6 +517,8 @@ public:
         const auto mode=opts.count("experts")?opts.at("experts"):"resident";
         const auto routing=opts.count("routing")?opts.at("routing"):"actual";
         const bool slots=mode=="slots";
+        if(tp=="experts" && !slots)
+            return Error{ErrorCategory::invalid_argument,"tensor_parallel=experts requires experts=slots"};
         if(!slots && mode!="resident") return Error{ErrorCategory::invalid_argument,"experts must be resident or slots"};
         if(routing!="actual" && routing!=(slots?"learned":"history"))
             return Error{ErrorCategory::invalid_argument,"Qwen4 routing must be actual, history (resident only) or learned (slots only)"};
@@ -526,7 +529,7 @@ public:
             return Error{ErrorCategory::incompatible,"routing=learned requires catalog role prerouter (prerouter.gguf)"};
         WeightDescription result;
         result.configuration={{"routing",{"actual","history","learned"},"actual"},{"experts",{"resident","slots"},"resident"},{"numa_split",{},"auto"},
-                              {"tensor_parallel",{"off","head","dense","auto"},"off"}};
+                              {"tensor_parallel",{"off","head","dense","experts","auto"},"off"}};
         if(tp!="off") result.configuration.push_back({"tp_threads",{},"auto"});
         if(tp=="auto") result.configuration.push_back({"tp_select",{},""});
         if(routing=="learned") {

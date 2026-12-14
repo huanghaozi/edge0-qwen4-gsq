@@ -107,6 +107,16 @@ public:
         return {};
     }
     int cpu_count() const { return CPU_COUNT(&cpus_); }
+    std::vector<int> worker_cpus(int count) const {
+        std::vector<int> ids;
+        for (int i=0;i<CPU_SETSIZE;++i) if (CPU_ISSET(i,&cpus_)) ids.push_back(i);
+        if (count<1 || count>int(ids.size())) return {};
+        // GGML assigns worker zero last. Keep the same dispatcher CPU when
+        // prefill and decode use different pools on the same NUMA lane.
+        ids[count-1]=ids.back();
+        ids.resize(count);
+        return ids;
+    }
     std::string bind_thread() const {
         if (sched_setaffinity(0,sizeof(cpus_),&cpus_) != 0) return error("sched_setaffinity",errno);
         // The kernel subtracts one from maxnode before copying the mask.
@@ -115,17 +125,24 @@ public:
     }
     static void release(void* ptr, std::size_t bytes) { munmap(ptr,bytes); }
     // Dedicated mappings never share a malloc page with an unrelated allocation.
-    void* allocate(std::size_t size, std::size_t& bytes, std::string& failure) const {
+    void* allocate(std::size_t size, std::size_t& bytes, std::string& failure,
+                   const NumaNode* peer=nullptr, std::size_t prefix=0) const {
         failure.clear();
         const long page = sysconf(_SC_PAGESIZE);
         if (page <= 0 || !size || size > std::numeric_limits<std::size_t>::max() - (static_cast<std::size_t>(page)-1)) {
             failure="invalid NUMA allocation size"; return nullptr;
+        }
+        if (peer && (!prefix || prefix>=size || prefix%page || peer==this)) {
+            failure="expert gate allocation must end on a page boundary"; return nullptr;
         }
         bytes = (size + page - 1) / page * page;
         void* ptr = mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
         if (ptr == MAP_FAILED) { failure = error("mmap",errno); return nullptr; }
         auto fail = [&](const char* what,int code) -> void* { release(ptr,bytes); failure=error(what,code); return nullptr; };
         if (syscall(SYS_mbind,ptr,bytes,policy,mask_.data(),mask_.size()*bits+1,0) != 0) return fail("mbind",errno);
+        if (peer && syscall(SYS_mbind,ptr,prefix,policy,peer->mask_.data(),peer->mask_.size()*bits+1,0)!=0) {
+            failure=peer->error("mbind(gate)",errno); release(ptr,bytes); return nullptr;
+        }
         // Fault writable pages before asynchronous pool fills. A successful policy
         // installation alone does not prove the physical location of any page.
         void* pages[512]; int locations[512];
@@ -138,8 +155,12 @@ public:
             }
             const auto rc=syscall(SYS_move_pages,0,count,pages,nullptr,locations,0);
             if (rc!=0) return fail("move_pages(query)",rc<0 ? errno : EIO);
-            for (std::size_t i=0;i<count;++i) if (locations[i]!=id_)
-                return fail("wrong physical page location",locations[i]<0 ? -locations[i] : EXDEV);
+            for (std::size_t i=0;i<count;++i) {
+                const auto at=offset-(count-i)*page;
+                const int wanted=peer && at<prefix ? peer->id_ : id_;
+                if (locations[i]!=wanted)
+                    return fail("wrong physical page location",locations[i]<0 ? -locations[i] : EXDEV);
+            }
         }
         return ptr;
     }

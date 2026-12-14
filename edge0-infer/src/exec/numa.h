@@ -12,9 +12,10 @@ Result<int> resolve_tp_threads(const std::string&, int ggml_threads, int allowed
 std::string automatic_numa_split(std::size_t layers, const Stages&);
 
 // Contiguous [K,M0], [K,M1] and F32 [K,N] -> F32 [M0+M1,N].
+// With slots: two [2048,512,S] banks and one input -> [512,8,2] in node order.
 // Returns nullptr on unsupported inputs or worker setup failure. Keep split alive through compute.
 ggml_tensor* parallel_mm(ggml_context*, ggml_tensor* left, ggml_tensor* right, ggml_tensor* x,
-                         const std::shared_ptr<NumaSplit>&);
+                         const std::shared_ptr<NumaSplit>&, ggml_tensor* slots=nullptr);
 class RowWorkers;
 
 class NumaLane {
@@ -22,6 +23,7 @@ public:
     ~NumaLane();
     Status bind_loader_thread() const;
     ggml_backend_buffer_type_t buffer_type() const;
+    ggml_backend_buffer_t allocate_experts(std::size_t bytes, std::size_t gate_bytes, const NumaLane& peer) const;
     Error allocation_error() const;
     Result<std::shared_ptr<NumaWorkspace>> allocate_graph(Budget&, const std::string& device,
                                                          ggml_cgraph*, ggml_gallocr_t&);
@@ -40,7 +42,7 @@ public:
 private:
     friend class NumaAllocation;
     friend ggml_tensor* parallel_mm(ggml_context*, ggml_tensor*, ggml_tensor*, ggml_tensor*,
-                                    const std::shared_ptr<NumaSplit>&);
+                                    const std::shared_ptr<NumaSplit>&, ggml_tensor*);
     explicit NumaSplit(NumaLayout layout) : layout_(layout) {}
     void start_rows();
     NumaLayout layout_;
@@ -51,12 +53,13 @@ private:
 // Lexical allocation context; never changes the caller's CPU affinity or memory policy.
 class NumaAllocation {
 public:
-    NumaAllocation(const std::shared_ptr<NumaSplit>&, std::size_t layer);
+    NumaAllocation(const std::shared_ptr<NumaSplit>&, std::size_t layer, bool remote_gate=false);
     ~NumaAllocation();
     NumaAllocation(const NumaAllocation&) = delete;
     NumaAllocation& operator=(const NumaAllocation&) = delete;
     static const std::shared_ptr<NumaLane>& current();
+    static const std::shared_ptr<NumaLane>& gate_lane();
 private:
-    std::shared_ptr<NumaLane> previous_;
+    std::shared_ptr<NumaLane> previous_, previous_gate_;
 };
 }

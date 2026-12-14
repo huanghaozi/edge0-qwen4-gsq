@@ -46,6 +46,11 @@ assert not os.environ.get('EDGE0_MTP') and not os.environ.get('EDGE0_TP_PROFILE'
 assert Path(val('--model')).name == 'my model'
 if not os.getenv('SINGLE_NODE'):
     print('NUMA: selected nodes 0,1 (split layer 20, strict)', file=sys.stderr)
+if os.getenv('EDGE0_NUMA_PIN') == '1':
+    for i in range(2):
+        print(f'NUMA: pinned graph pool node {i}', file=sys.stderr)
+if 'tp_threads=8' in a:
+    print('NUMA: TP worker pools node 0=8, node 1=8', file=sys.stderr)
 mem = dict(ledger=dict(peak_bytes=100), rss=dict(values=dict(peak_bytes=100)))
 if a[1] == 'bench':
     assert os.environ['EDGE0_GSQ_PROFILE']=='0' and val('--warmup')=='10' and val('--ntok')=='100'
@@ -53,9 +58,9 @@ if a[1] == 'bench':
           decode_forwards=100, generated_ids=[3]*111, end_token_count=0, stop_reason='length',
           mtp_verified=0, decode_seconds=10.0, memory_snapshot=mem)))
     sys.exit()
-assert val('--user') == '你好，请用中文介绍一下你自己。' if '--user' in a else '--user-file' in a
+assert val('--user') in ('你好，请用中文介绍一下你自己。','你好，请用中文介绍一下你自己.') if '--user' in a else '--user-file' in a
 row = dict(stop_reason='length', generated_count=int(val('--max-tokens')), input_complete=True,
-           state_valid=True, tail_is_end=False, request_summary=dict(decode_tokens_per_second=8.0),
+           state_valid=True, tail_is_end=False, request_summary=dict(decode_tokens_per_second=8.0, decode_seconds=0.875),
            memory_snapshot=mem, weight_activity=dict(decode=dict(bytes=32, loads=1, hits=2)))
 print('GSQ_PROFILE phase=decode steps=7 inputs_ple_s=0.1 expert_load_s=0.2 graph_execute_s=0.3 other_forward_s=0.4', file=sys.stderr)
 print(json.dumps(row, separators=(',', ':')), file=sys.stderr)
@@ -63,6 +68,8 @@ print('private response')
 if os.getenv('EDGE0_GSQ_PROFILE') in ('1','2'):
     op = 'QWEN4_FUSION' if os.getenv('EDGE0_QWEN4_FUSION') == 'exact' else 'ADD'
     print(f'gsq-profile phase=decode op={op} calls=1687 wall_ms=3.1', file=sys.stderr)
+    if 'tensor_parallel=experts' in a and not os.getenv('OMIT_PAIRS'):
+        print('gsq-profile phase=decode op=EXPERT_PAIR calls=280 wall_ms=2.1', file=sys.stderr)
 if '--out' in a:
     d = Path(val('--out'))
     d.mkdir()
@@ -107,7 +114,7 @@ class OfflineSuite(unittest.TestCase):
         return Path(next(s.split(' ',1)[1] for s in result.stdout.splitlines() if s.startswith('本轮目录 ')))
 
     def test_full_suite(self):
-        d = self.launch()
+        d = self.launch('--dual')
         log = (d/'commands.log').read_text()
         self.assertIn('--expert 3 --threads 16 --warmup 10 --iters 50', log)
         self.assertIn('--all-dense --threads 16 --warmup 5 --iters 30', log)
@@ -120,10 +127,13 @@ class OfflineSuite(unittest.TestCase):
         self.assertEqual(len(n2.read_csv(d/'readers/summary.csv')), 6)
         self.assertEqual(len(json.loads((d/'fusion/summary.json').read_bytes())['tok_s']['exact']), 3)
         self.assertIn('cpu-clock:u', (d/'report.md').read_text())
+        self.assertIn('experts8 一致', (d/'report.md').read_text())
+        self.assertIn('tensor_parallel=experts', log)
         with tarfile.open(d/'results.tar.gz') as tar:
             files = tar.getnames()
             for name in ('fusion/summary.json', 'dense.csv', 'ops-8/ops.csv', 'ops-16/ops.csv',
-                         'report.md', 'tp-16-8.json', 'abc/summary.csv', 'perf-stat-off.csv', 'perf-hot-exact.txt'):
+                         'report.md', 'tp-16-8.json', 'abc/summary.csv', 'perf-stat-off.csv', 'perf-hot-exact.txt',
+                         'parallel/ops.csv', 'parallel/phases.csv'):
                 self.assertIn(name, files)
             for item in tar.getmembers():
                 self.assertFalse(item.name.endswith(('.data', '.stderr', '.log', '.routes', '.f32')))
@@ -141,6 +151,8 @@ class OfflineSuite(unittest.TestCase):
         self.assertFalse((d2/'tp-16-8.json').exists())
         self.assertIn('23', (d2/'errors.log').read_text())
         self.launch('ops', SINGLE_NODE='1', code=1)
+        invalid = self.launch('parallel', 'fusion', '--dual', OMIT_PAIRS='1', code=1)
+        self.assertFalse((invalid/'fusion/summary.json').exists())
 
 
 if __name__ == '__main__':

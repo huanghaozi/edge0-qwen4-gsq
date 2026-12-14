@@ -49,6 +49,7 @@ class RowWorkers {
                 const auto dot_type = traits->vec_dot_type;
                 const int k = static_cast<int>(w->ne[0]);
                 const size_t stride = ggml_row_size(dot_type, k);
+                const auto* slots = dst->src[3];
                 if (!index && dot_type != GGML_TYPE_F32) {
                     auto convert = ggml_get_type_traits_cpu(dot_type)->from_float;
                     for (auto n = first; n < end; ++n)
@@ -60,6 +61,21 @@ class RowWorkers {
                 }
                 const int64_t offset = side ? dst->src[0]->ne[1] : 0;
                 const int64_t begin = w->ne[1]*index/count, limit = w->ne[1]*(index+1)/count;
+                if (slots) {
+                    // One shared input, eight independently routed matrices, one projection per node.
+                    // Keep the slot order even if the cache has remapped every expert this step.
+                    const auto* ids = static_cast<const int32_t*>(slots->data);
+                    auto* output = static_cast<float*>(dst->data) + side*dst->ne[0]*dst->ne[1];
+                    for (int64_t j = 0; j < dst->ne[1]; ++j) {
+                        GGML_ASSERT(ids[j] >= 0 && ids[j] < w->ne[2]);
+                        const auto* base = static_cast<const char*>(w->data) + ids[j]*w->nb[2];
+                        for (auto r=begin; r<limit; ++r)
+                            traits->vec_dot(k, output + j*dst->ne[0]+r, 0, base+r*w->nb[1], 0, storage, 0, 1);
+                    }
+                    lock.lock();
+                    if (!--remaining) done.notify_one();
+                    continue;
+                }
                 auto m=begin;
 #if defined(GGML_GSQ_PAIR) && (GGML_GSQ_PAIR & 1)
                 // This custom op bypasses the normal GGML mul_mat dispatcher.
@@ -104,12 +120,13 @@ class RowWorkers {
         const auto* w = dst->src[0];
         const auto type = ggml_get_type_traits_cpu(w->type)->vec_dot_type;
         const int64_t tile = type == GGML_TYPE_F32 ? 8 : std::min<size_t>(8, capacity/ggml_row_size(type, w->ne[0]));
-        for (int64_t n = 0; n < dst->ne[1]; n += tile) {
+        const int64_t inputs = dst->src[3] ? 1 : dst->ne[1];
+        for (int64_t n = 0; n < inputs; n += tile) {
             for (auto& group : groups_) {
                 std::lock_guard<std::mutex> lock(group.mutex);
                 group.dst = dst;
                 group.first = n;
-                group.end = std::min(n+tile, dst->ne[1]);
+                group.end = std::min(n+tile, inputs);
                 group.remaining = group.threads.size();
                 ++group.generation;
                 if (type == GGML_TYPE_F32) {
@@ -144,6 +161,23 @@ public:
             if (!result.get()) return false;
         }
         return true;
+    }
+    ggml_tensor* expert_pair(ggml_context* ctx, ggml_tensor* a, ggml_tensor* b, ggml_tensor* x, ggml_tensor* ids) {
+        if (!ctx || !a || !b || !x || !ids || !ggml_are_same_shape(a,b) || a->ne[3]!=1 ||
+            a->ne[0]!=2048 || a->ne[1]!=512 || a->ne[2]<8 || !ggml_is_contiguous(a) || !ggml_is_contiguous(b) ||
+            ids->type!=GGML_TYPE_I32 || !ggml_is_contiguous(ids) || ggml_nelements(ids)!=8 ||
+            x->type!=GGML_TYPE_F32 || !ggml_is_contiguous(x) || ggml_nelements(x)!=a->ne[0]) return nullptr;
+        for (auto* w : {a,b}) {
+            const auto* traits=ggml_get_type_traits_cpu(w->type);
+            if (!traits || !traits->vec_dot || traits->vec_dot_type==GGML_TYPE_F32 ||
+                !ggml_get_type_traits_cpu(traits->vec_dot_type)->from_float ||
+                ggml_row_size(traits->vec_dot_type, w->ne[0])>capacity) return nullptr;
+        }
+        ggml_tensor* args[] = {a,b,x,ids};
+        return ggml_custom_4d(ctx, GGML_TYPE_F32, a->ne[1], 8, 2, 1, args, 4,
+            [](ggml_tensor* dst, int, int nth, void* data) {
+                static_cast<RowWorkers*>(data)->compute(dst, nth);
+            }, 1, this);
     }
     ggml_tensor* build(ggml_context* ctx, ggml_tensor* a, ggml_tensor* b, ggml_tensor* x) {
         if (!ctx || !a || !b || !x || a->type != b->type || x->type != GGML_TYPE_F32 ||

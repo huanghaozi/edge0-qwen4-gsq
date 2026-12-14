@@ -3,6 +3,7 @@
 #include "tests/support/check.h"
 #include <type_traits>
 #include <utility>
+#include <thread>
 
 int main() {
     using edge0::platform::BackendFacility;
@@ -27,6 +28,9 @@ int main() {
     CHECK(edge0::platform::probe("CPU").first);
     CHECK(!edge0::platform::probe("nonexistent-device").first);
     using namespace edge0::platform;
+    CHECK(!BackendFacility::create("CPU",{2,2},{0,0}).first);
+    CHECK(!BackendFacility::create("CPU",{1,1},{-1}).first);
+    CHECK(!BackendFacility::create("CPU",{1,2},{0}).first);
 #if defined(__linux__) && !defined(__ANDROID__)
     NumaTopology topology;
     topology.memory=numa_ids("0,2-4,7,9");
@@ -51,6 +55,33 @@ int main() {
     CHECK(topology.select("0-3,7,9",cpus)==std::vector<int>({7}));
     topology.memory=numa_ids("0,7-");
     CHECK(topology.select("0-3,7,9",cpus).empty());
+    // A NUMA dispatcher lives on its own thread. Check actual CPU masks inside
+    // a multi-task GGML op without changing affinity on the test's caller.
+    std::thread([] {
+        cpu_set_t allowed;
+        CHECK(sched_getaffinity(0,sizeof(allowed),&allowed)==0);
+        std::vector<int> list;
+        for (int i=0;i<GGML_MAX_N_THREADS && list.size()<2;++i)
+            if (CPU_ISSET(i,&allowed)) list.push_back(i);
+        if (list.size()!=2) return;
+        auto made=BackendFacility::create("CPU",{2,2},list);
+        CHECK(made.first);
+        auto* ctx=ggml_init({2u<<20,nullptr,false});
+        CHECK(ctx);
+        auto* x=ggml_new_tensor_1d(ctx,GGML_TYPE_F32,2);
+        int observed[2]={-1,-1};
+        auto* out=ggml_custom_4d(ctx,GGML_TYPE_F32,2,1,1,1,&x,1,
+            [](ggml_tensor*,int ith,int nth,void* ptr) {
+                cpu_set_t local;
+                CHECK(nth==2 && sched_getaffinity(0,sizeof(local),&local)==0 && CPU_COUNT(&local)==1);
+                static_cast<int*>(ptr)[ith]=sched_getcpu();
+            },2,observed);
+        auto* graph=ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph,out);
+        CHECK(ggml_backend_graph_compute(made.first.handle(),graph)==GGML_STATUS_SUCCESS);
+        CHECK(observed[0]==list[1] && observed[1]==list[0]);
+        ggml_free(ctx);
+    }).join();
 #endif
     CHECK(consumption({true, false, false}) == Consumption::direct);
     CHECK(consumption({true, true, true}) == Consumption::direct);

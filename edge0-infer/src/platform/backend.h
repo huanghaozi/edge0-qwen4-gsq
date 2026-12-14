@@ -38,7 +38,8 @@ public:
     explicit operator bool() const noexcept { return backend_ != nullptr; }
     ggml_backend_t handle() const noexcept { return backend_; }
     ggml_backend_dev_t device() const noexcept { return backend_ ? ggml_backend_get_device(backend_) : nullptr; }
-    static std::pair<BackendFacility, std::string> create(const std::string& device, CpuThreads threads = default_cpu_threads());
+    static std::pair<BackendFacility, std::string> create(const std::string& device, CpuThreads threads = default_cpu_threads(),
+                                                         const std::vector<int>& worker_cpus = {});
     void select_cpu_use(CpuUse use);
     CpuUse cpu_use() const noexcept { return use_; }
     int cpu_threads() const noexcept { return use_ == CpuUse::single_token ? threads_.decode : threads_.prefill; }

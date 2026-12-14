@@ -22,7 +22,7 @@ QUERY = '你好，请用中文介绍一下你自己。'
 KEYS = ('attn_qkv_gate', 'ssm_out', 'hc_attn_down_inject', 'hc_ffn_down_inject',
         'hc_attn_up', 'hc_ffn_up', 'ffn_gate_exps', 'ffn_up_exps', 'ffn_down_exps')
 CASES = ('key', 'dense', 'scale', 'run')
-STAGES = ('check', *CASES, 'ops', 'tp', 'sweep', 'perf', 'fusion')
+STAGES = ('check', *CASES, 'parallel', 'ops', 'tp', 'sweep', 'perf', 'fusion')
 
 
 def parse(argv=None):
@@ -33,6 +33,7 @@ def parse(argv=None):
     p.add_argument('--dry-run', action='store_true', help='只打印计划，不读模型，不执行测试')
     p.add_argument('--no-perf', action='store_true', help='不运行 Linux perf')
     p.add_argument('--short', action='store_true', help='fusion 只做短测，不跑 627 输入长测')
+    p.add_argument('--dual', action='store_true', help='fusion 长测使用双节点专家投影和词表切分，固定 32 槽')
     p.add_argument('--runs', type=int, default=3, help='fusion 长测每种模式轮数，默认 3')
     p.add_argument('--dense-csv', type=Path, help='复用本机同模型的 16 线程 dense.csv，省去全扫描')
     a = p.parse_args(argv)
@@ -47,6 +48,10 @@ def parse(argv=None):
         wanted.discard('perf')
     if not wanted or a.runs < 1:
         p.error('至少选择一项测试，轮数必须为正')
+    if a.dual and 'fusion' not in wanted:
+        p.error('--dual 用于 fusion，短测对照请直接使用 parallel')
+    if a.dual:
+        wanted.add('parallel')
     a.stages = [k for k in STAGES if k in wanted]
     a.model = a.model.resolve()
     return a
@@ -109,10 +114,10 @@ class Suite:
         with log.open('xb') as dest:
             if split:
                 with log.with_suffix('.stderr').open('xb') as err:
-                    subprocess.run(cmd, env=self.env, stdout=dest, stderr=err, check=True, timeout=timeout)
+                    subprocess.run(cmd, env=env or self.env, stdout=dest, stderr=err, check=True, timeout=timeout)
             elif cmd[0] == sys.executable:
                 # Show progress during multi-run comparisons. The drivers time out each child.
-                with subprocess.Popen(cmd, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as driver:
+                with subprocess.Popen(cmd, env=env or self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as driver:
                     for line in driver.stdout:
                         dest.write(line)
                         dest.flush()
@@ -182,6 +187,58 @@ class Suite:
             rate = row['request_summary']['decode_tokens_per_second']
             self.note(f"8 线程 dense 中文短测生成 {row['generated_count']} 个 token，解码 {rate:.3f} tok/s")
 
+    def parallel(self):
+        from fusion_ab import audit, profile_rows
+        folder = self.out/'parallel'
+        if not self.args.dry_run:
+            folder.mkdir()
+        baseline = None
+        rejected = []
+        # Single-variable steps after pin16. The last two trials differ only in expert placement/dispatch.
+        for name, threads, tp, fusion in [('base16', 16, 'off', 'off'), ('pin16', 16, 'off', 'off'),
+                                         ('pin8', 8, 'off', 'off'), ('exact8', 8, 'off', 'exact'),
+                                         ('head8', 8, 'head', 'exact'), ('experts8', 8, 'experts', 'exact')]:
+            env = dict(self.env, EDGE0_GSQ_PROFILE='1', EDGE0_QWEN4_FUSION=fusion)
+            if name != 'base16':
+                env.update(EDGE0_NUMA_PIN='1', EDGE0_QWEN4_SLOT_TRANSFERS='1')
+            routes = folder/(name+'.routes')
+            cmd = [self.bin/'edge0-infer', 'run', '--model', self.args.model, '--device', 'cpu',
+                   '--threads', threads, '--prefill-threads', threads, '--memory-budget', 10000000000,
+                   '--model-option', 'experts=slots', '--model-option', 'expert_slots=32',
+                   '--model-option', 'tensor_parallel='+tp, '--thinking', 'off', '--temperature', 0,
+                   '--presence-penalty', 0, '--max-tokens', 8, '--user', '你好，请用中文介绍一下你自己.',
+                   '--verbose', '--out', folder/name, '--route-trace', routes]
+            if tp != 'off':
+                cmd += ['--model-option', 'tp_threads=8']
+            log = self.command(cmd, f'parallel/{name}.stdout', split=True, env=env, timeout=1200).with_suffix('.stderr')
+            if self.args.dry_run:
+                continue
+            row = validate_run(log)
+            lines = log.read_text(encoding='utf8', errors='replace').splitlines()
+            if name != 'base16' and (sum(s.startswith('NUMA: pinned graph pool') for s in lines) < 2 or
+                                     any('failed to set affinity' in s for s in lines)):
+                raise ValueError(name+' 未确认两边的工作线程绑核')
+            if tp != 'off' and not any('NUMA: TP worker pools' in s for s in lines):
+                raise ValueError(name+' 未启动 TP 工作线程')
+            fused = profile_rows(folder, name, lines)
+            current = audit(folder/name, routes, 10000000000)
+            if baseline is None:
+                baseline = current
+            pairs = sum(int(r['calls']) for r in read_csv(folder/'ops.csv')
+                        if r['test']==name and r['op']=='EXPERT_PAIR' and r['phase']=='decode')
+            if pairs != (280 if tp=='experts' else 0) or fused != (1687 if fusion=='exact' else 0):
+                raise ValueError(name+' 算子调用次数不符，请检查程序版本')
+            if current != baseline:
+                rejected.append(name)
+                self.note(name+' 输入、输出、logits 或路由不一致，排除本组')
+            else:
+                secs = row['request_summary']['decode_seconds']
+                self.note(f'{name} 一致，7 步诊断 {1000*secs/7:.2f} ms/步，双节点专家投影 {pairs} 次')
+        if not self.args.dry_run:
+            self.hotspots(folder)
+            if rejected:
+                raise ValueError('一致性检查失败 ' + ', '.join(rejected))
+
     def latency(self, name, threads, *opts, runs=2):
         folder = self.out / name
         self.command([sys.executable, HERE/'slot_latency.py', self.args.model, '--binary', self.bin/'edge0-infer',
@@ -213,7 +270,7 @@ class Suite:
             top = sorted((r for r in rows if r['test'] == label), key=lambda r: -float(r['wall_ms']))[:5]
             self.note(f'{folder.name} {label} 解码热点（累计 ms） ' +
                       '、'.join(f"{r['op']} {float(r['wall_ms']):.2f}" for r in top))
-        phases = folder / ('phases.csv' if folder.name == 'fusion' else 'summary.csv')
+        phases = folder / ('phases.csv' if folder.name in ('fusion', 'parallel') else 'summary.csv')
         self.files.add(phases)
         for r in read_csv(phases):
             if r['phase'] == 'decode' and int(r['steps']):
@@ -252,8 +309,14 @@ class Suite:
     def fusion(self):
         folder = self.out / 'fusion'
         opts = [] if self.args.short else ['--length-627', '--runs', self.args.runs]
+        env = self.env
+        if self.args.dual:
+            opts += ['--tp', 'experts', '--tp-threads', 8]
+            env = dict(self.env, EDGE0_NUMA_PIN='1')
+            self.note('本轮 fusion 固定双节点专家投影和词表切分，8 线程、32 槽')
         self.command([sys.executable, HERE/'fusion_ab.py', self.args.model, '--binary', self.bin/'edge0-infer',
-                      '--out', folder, '--threads', 8, '--slots', 64, *opts], 'fusion.log')
+                      '--out', folder, '--threads', 8, '--slots', 32 if self.args.dual else 64, *opts],
+                     'fusion.log', env=env)
         if self.args.dry_run:
             return
         self.note('短测通过，输入、输出、完整 logits 和路由一致')
@@ -354,6 +417,9 @@ class Suite:
                 if stage == 'tp' and 'dense' in failed:
                     self.note('跳过 tp，本轮 dense 数据不可用')
                     continue
+                if stage == 'fusion' and self.args.dual and 'parallel' in failed:
+                    self.note('跳过双节点专家长测，短测对照失败')
+                    continue
                 try:
                     getattr(self, stage)()
                 except (OSError, ValueError, KeyError, IndexError, TypeError, csv.Error, subprocess.SubprocessError) as e:
@@ -388,7 +454,7 @@ def main(argv=None):
     if ('key' in args.stages or 'scale' in args.stages or
             ('dense' in args.stages and not args.dense_csv)) and not (args.model/'base.gguf').is_file():
         raise SystemExit(f'缺少 {args.model}/base.gguf，请用 --model 指定模型目录')
-    if set(args.stages) & {'run', 'ops', 'tp', 'sweep', 'perf', 'fusion'}:
+    if set(args.stages) & {'run', 'parallel', 'ops', 'tp', 'sweep', 'perf', 'fusion'}:
         for name in ('assets.tsv', 'base.gguf', 'ple.gguf'):
             if not (args.model/name).is_file():
                 raise SystemExit(f'缺少 {args.model/name}，请用 --model 指定已组装的模型目录')

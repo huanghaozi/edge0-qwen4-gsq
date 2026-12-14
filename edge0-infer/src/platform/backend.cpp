@@ -100,7 +100,8 @@ void BackendFacility::select_cpu_use(CpuUse use) {
     set_pool_(backend_, use == CpuUse::single_token ? decode_pool_ : prefill_pool_);
     set_threads_(backend_, cpu_threads());
 }
-std::pair<BackendFacility, std::string> BackendFacility::create(const std::string& name, CpuThreads threads) {
+std::pair<BackendFacility, std::string> BackendFacility::create(const std::string& name, CpuThreads threads,
+                                                                 const std::vector<int>& worker_cpus) {
     const auto device = ggml_backend_dev_by_name(name.c_str());
     if (!device || name != ggml_backend_dev_name(device))
         return {BackendFacility{}, "Device does not exist or backend was not compiled: " + name};
@@ -121,6 +122,17 @@ std::pair<BackendFacility, std::string> BackendFacility::create(const std::strin
         result.threads_ = threads;
         // Bound spinning between graphs when CPU workers contend with TP or I/O.
         auto params = ggml_threadpool_params_default(threads.decode);
+        if (!worker_cpus.empty()) {
+            if (threads.prefill!=threads.decode || int(worker_cpus.size())!=threads.decode)
+                return {BackendFacility{}, "Pinned pools need one CPU per thread"};
+            for (int cpu : worker_cpus) {
+                if (cpu<0 || cpu>=GGML_MAX_N_THREADS || params.cpumask[cpu])
+                    return {BackendFacility{}, "Invalid or duplicate worker CPU"};
+                params.cpumask[cpu]=true;
+            }
+            params.strict_cpu=true;
+            params.poll=1;
+        }
         if(const char* value=std::getenv("EDGE0_GGML_POLL")) {
             char* end=nullptr;
             const long poll=std::strtol(value,&end,10);
@@ -169,6 +181,9 @@ bool confirm_completion(ggml_backend_t backend, ggml_cgraph* empty_graph) {
     // Pinned GGML: ggml_metal_synchronize latches has_error; the next
     // ggml_metal_graph_compute reports it before encoding any commands.
     ggml_backend_synchronize(backend);
+    // The CPU backend reports status synchronously from graph_compute. Do not
+    // launch another empty graph (and wake its thread pool) after every segment.
+    if (ggml_backend_get_default_buffer_type(backend)==ggml_backend_cpu_buffer_type()) return true;
     const auto status = ggml_backend_graph_compute_async(backend, empty_graph);
     ggml_backend_synchronize(backend);
     return status == GGML_STATUS_SUCCESS;

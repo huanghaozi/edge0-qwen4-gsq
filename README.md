@@ -6,6 +6,8 @@
 
 ## 已经有模型，直接测试双 NUMA
 
+**v0.3.7 建议先执行 `bash n2.sh parallel`**。只用一条命令就能对比 16 线程、32 槽原图，绑核与传输复用，8 线程，精确融合，词表切分，以及同一层的专家 gate 和 up 跨节点并行。看报告中的 `head8` 和 `experts8` 可单独判断专家投影并行的收益。完整长测用 `bash n2.sh fusion --dual`，自动先做上述一致性检查。
+
 从 [GitHub Release](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/latest) 下载并解压 N2 包，在解压目录里运行 **`bash n2.sh`**。默认读取 `/storage/models/gsq`，要求 `/storage/tmp` 可写。脚本串行完成内核检查、矩阵扫描、中文推理、算子分析、TP 及线程对照、可用的 Linux perf 采样和融合一致性与速度验证。只跑原来四组用 `bash n2.sh cases`。每次运行都会打印本轮中文报告和本地统计包路径。
 
 用 `bash n2.sh --dry-run` 查看计划。详见包内 `N2.zh-CN.md` 或[在线中文测试指南](https://github.com/huanghaozi/edge0-qwen4-gsq/blob/main/edge0-infer/N2.zh-CN.md)。单节点设备请使用下文的单节点测试，双节点脚本会拒绝单节点推理结果。

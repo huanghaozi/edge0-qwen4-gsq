@@ -436,8 +436,25 @@ struct Builder {
         const auto top=p("top_k"),embedding=p("n_embd");
         if (!ids) { auto routing=route(x,layer); ids=routing.first; weights=routing.second; }
         auto* input=ggml_reshape_3d(c,x,embedding,1,n);
-        auto* gate=mm(prefix+"ffn_gate_exps.weight",input,ids);
-        auto* up=mm(prefix+"ffn_up_exps.weight",input,ids);
+        ggml_tensor *gate, *up;
+        if (model->numa && n==1 && request.phase==exec::Phase::decode &&
+            model->options.count("tensor_parallel") && model->options.at("tensor_parallel")=="experts") {
+            // Slot storage puts gate on the other node, up and down on this layer's node.
+            // Both projections consume the same input and the same eight validated slot indices.
+            auto* wgate=weight(prefix+"ffn_gate_exps.weight");
+            auto* wup=weight(prefix+"ffn_up_exps.weight");
+            const bool local_first=std::size_t(layer)<model->numa->layout().split;
+            auto* both=exec::parallel_mm(c,local_first?wup:wgate,local_first?wgate:wup,input,model->numa,ids);
+            if (!both) throw Error{ErrorCategory::unsupported,"Unsupported paired expert projection: "+prefix};
+            ggml_set_name(both,"gsq.expert_pair");
+            auto view=[&](bool side) {
+                return ggml_view_3d(c,both,both->ne[0],top,1,both->nb[1],both->nb[2],side?both->nb[2]:0);
+            };
+            gate=view(local_first); up=view(!local_first);
+        } else {
+            gate=mm(prefix+"ffn_gate_exps.weight",input,ids);
+            up=mm(prefix+"ffn_up_exps.weight",input,ids);
+        }
         auto swiglu=[&](ggml_tensor* a,ggml_tensor* b) {
             return fuse!=fusion::Mode::off ? ggml_swiglu_split(c,a,b) : ggml_mul(c,ggml_silu(c,a),b);
         };

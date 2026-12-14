@@ -58,7 +58,8 @@ inline exec::Status load_numa_weights(LoadedModel& model,const WeightDescription
     model.pool_descriptions=description.pools;
     for (const auto& pool:description.pools) {
         if (pool.layer>=layers) return Error{ErrorCategory::incompatible,"Invalid NUMA layer for expert pool"};
-        exec::NumaAllocation scope(model.numa,pool.layer);
+        const bool paired=model.options.count("tensor_parallel") && model.options.at("tensor_parallel")=="experts";
+        exec::NumaAllocation scope(model.numa,pool.layer,paired);
         auto created=weights::ExpertPool::create_pools(model.weights,backend,pool);
         if (!created) return created.error();
         model.pools.push_back(created.value());

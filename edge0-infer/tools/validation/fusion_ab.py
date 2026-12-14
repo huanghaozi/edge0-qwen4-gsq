@@ -78,7 +78,7 @@ def main():
     group.add_argument('--slots', type=int, default=64)
     group.add_argument('--resident', action='store_true')
     p.add_argument('--budget', type=int, default=16000000000)
-    p.add_argument('--tp', choices=['off', 'head', 'auto'], default='off')
+    p.add_argument('--tp', choices=['off', 'head', 'experts', 'auto'], default='off')
     p.add_argument('--tp-threads', type=int, default=8)
     p.add_argument('--profile', type=Path)
     p.add_argument('--length-627', action='store_true', help='also time independent processes in alternating order')
@@ -91,6 +91,8 @@ def main():
         p.error('invalid threads, slots, budget, runs or timeout')
     if (a.tp == 'auto') != bool(a.profile) or (a.tp != 'off' and a.split == 'off'):
         p.error('auto TP needs --profile, all TP modes need two NUMA nodes')
+    if a.tp == 'experts' and a.resident:
+        p.error('experts TP needs slots')
     common = ['--device', 'cpu', '--model', str(a.model), '--threads', str(a.threads),
               '--prefill-threads', str(a.threads), '--memory-budget', str(a.budget),
               '--temperature', '0', '--presence-penalty', '0', '--thinking', 'off',
@@ -99,7 +101,7 @@ def main():
     if a.tp == 'auto':
         from tp_profile import options
         common += options(a.profile, a.threads, a.tp_threads, a.model)
-    elif a.tp == 'head':
+    elif a.tp in ('head', 'experts'):
         common += ['--model-option', f'tp_threads={a.tp_threads}']
     if not a.resident:
         common += ['--model-option', 'experts=slots', '--model-option', f'expert_slots={a.slots}']
@@ -133,6 +135,11 @@ def main():
             fused = profile_rows(out, mode, lines)
             if profile and fused != (7 * 241 if mode == 'exact' else 0):
                 raise SystemExit(f'{label} unexpected fusion count {fused}, check binary and {log}')
+            if profile and a.tp == 'experts':
+                pairs = [dict(x.split('=', 1) for x in s.split()[1:]) for s in lines
+                         if s.startswith('gsq-profile phase=decode op=EXPERT_PAIR ')]
+                if sum(int(r['calls']) for r in pairs) != 7*40:
+                    raise SystemExit(f'{label} unexpected paired expert count, check {log}')
         return stdout
 
     modes = ['off', 'exact']

@@ -98,7 +98,14 @@ Result<std::shared_ptr<Buffer>> allocate_buffer_on(Budget& budget, const std::sh
     if (!result->context) return failed("Storage metadata allocation failed");
     for (const auto& layout : layouts)
         result->tensors.push_back(ggml_new_tensor(result->context, layout.type, static_cast<int>(layout.dimensions.size()), layout.dimensions.data()));
-    result->buffer = ggml_backend_buft_alloc_buffer(type, size);
+    const auto& gate = NumaAllocation::gate_lane();
+    if (gate && purpose == Purpose::experts) {
+        // Pool storage is a single contiguous [all gate slots, all up slots, all down slots] allocation.
+        if (!lane || layouts.size()!=3) return invalid("Paired experts require gate, up and down arrays");
+        result->buffer = lane->allocate_experts(size, ggml_nbytes(result->tensors.front()), *gate);
+    } else {
+        result->buffer = ggml_backend_buft_alloc_buffer(type, size);
+    }
     if (!result->buffer) return lane ? lane->allocation_error() : failed("Backend buffer allocation failed");
     if (auto error = result->charges[0]->resize(ggml_backend_buffer_get_size(result->buffer))) return *error;
     auto allocator = ggml_tallocr_new(result->buffer);

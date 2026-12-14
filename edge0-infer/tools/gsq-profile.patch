@@ -25,7 +25,7 @@
 +};
 +static int gsq_mode;
 +static pthread_mutex_t gsq_lock = PTHREAD_MUTEX_INITIALIZER;
-+static struct gsq_sum gsq_totals[3][GGML_OP_COUNT + 2];
++static struct gsq_sum gsq_totals[3][GGML_OP_COUNT + 3];
 +
 +static inline uint64_t gsq_now(void) {
 +    struct timespec ts;
@@ -37,11 +37,11 @@
 +    static const char * phases[] = { "unknown", "decode", "prefill" };
 +    pthread_mutex_lock(&gsq_lock);
 +    for (int p = 0; p < 3; ++p) {
-+        for (int op = 1; op <= GGML_OP_COUNT + 1; ++op) {
++        for (int op = 1; op <= GGML_OP_COUNT + 2; ++op) {
 +            const struct gsq_sum s = gsq_totals[p][op];
 +            if (!s.calls) continue;
 +            fprintf(stderr, "gsq-profile phase=%s op=%s calls=%" PRIu64 " wall_ms=%.6f leader_ms=%.6f wait_ms=%.6f",
-+                    phases[p], op == GGML_OP_COUNT + 1 ? "QWEN4_FUSION" :
++                    phases[p], op == GGML_OP_COUNT + 2 ? "EXPERT_PAIR" : op == GGML_OP_COUNT + 1 ? "QWEN4_FUSION" :
 +                    op == GGML_OP_COUNT ? "RMS_NORM+MUL" : ggml_op_name((enum ggml_op) op),
 +                    s.calls, (s.compute + s.wait)*1e-6, s.compute*1e-6, s.wait*1e-6);
 +            if (gsq_mode == 2) {
@@ -86,7 +86,7 @@
 +        const struct gsq_sample sample = tp->samples[i];
 +        if (!sample.op) continue; // skipped, fused tail or aborted
 +        const int op = sample.op == GGML_OP_CUSTOM && !strcmp(tp->cgraph->nodes[i]->name, "gsq.fusion")
-+            ? GGML_OP_COUNT + 1 : sample.op;
++            ? GGML_OP_COUNT + 1 : sample.op == GGML_OP_CUSTOM && !strcmp(tp->cgraph->nodes[i]->name, "gsq.expert_pair") ? GGML_OP_COUNT + 2 : sample.op;
 +        struct gsq_sum * s = &gsq_totals[phase][op];
 +        ++s->calls;
 +        s->compute += sample.compute;
