@@ -5,6 +5,8 @@
 #include "tests/support/model_fixture.h"
 #include "tests/support/runtime.h"
 #include "models/edge0_35b/qwen4_recent.h"
+#include <chrono>
+#include <future>
 using namespace edge0;
 using test::take;
 int main(int argc,char** argv) {
@@ -41,6 +43,8 @@ int main(int argc,char** argv) {
                                     "blk.39.hc_ffn_down_inject.weight","output_hc_up.weight","blk.40.attn_q.weight"})
             assets["base"].tensors[name]={name,"base","dummy","q8_0",{64,6,1,1},{34,68,408,408},128,408,32};
         CHECK(qwen.describe_weight_storage(assets,{{"tensor_parallel","head"}}));
+        CHECK(!qwen.describe_weight_storage(assets,{{"tensor_parallel","experts"}}));
+        CHECK(qwen.describe_weight_storage(assets,{{"tensor_parallel","experts"},{"experts","slots"},{"tp_threads","8"}}));
         CHECK(!qwen.describe_weight_storage(assets,{{"tp_threads","8"}}));
         CHECK(!qwen.describe_weight_storage(assets,{{"tensor_parallel","head"},{"tp_threads","0"}}));
         CHECK(!qwen.describe_weight_storage(assets,{{"tensor_parallel","auto"},{"tp_threads","8"}}));
@@ -154,6 +158,8 @@ int main(int argc,char** argv) {
             CHECK(!loaded->weights.release_use(view.use));
             std::atomic<std::size_t> maximum_writing{0}, observed_reads{0};
             std::atomic<bool> overlap{false}, violation{false};
+            std::promise<void> saw_overlap;
+            auto overlap_event=saw_overlap.get_future();
             loaded->weights.before_read=[&](std::size_t) {
                 std::size_t writing=0;
                 bool computing=false;
@@ -165,7 +171,7 @@ int main(int argc,char** argv) {
                 }
                 auto previous=maximum_writing.load();
                 while(previous<writing && !maximum_writing.compare_exchange_weak(previous,writing)) {}
-                if(writing && computing) overlap=true;
+                if(writing && computing && !overlap.exchange(true)) saw_overlap.set_value();
                 ++observed_reads;
             };
             auto states_description=take(models::edge0_35b::describe_states(loaded->assets.definition));
@@ -173,7 +179,21 @@ int main(int argc,char** argv) {
             session::StateStore states;
             CHECK(!models::edge0_35b::initialize_session(loaded,*kv,states,budget, exec::Stages{backend, backend}));
             models::ForwardRequest forward{{1,2},{0,2},exec::Phase::prefill,{1},{}};
+            // Keep the current bank leased until the asynchronous reader has had
+            // a chance to observe it. The tiny fixture may finish in one timeslice.
+            const auto confirm=backend->confirm;
+            backend->confirm=[&](ggml_backend_t handle,ggml_cgraph* empty) {
+                if(!overlap) {
+                    const auto a=take(loaded->weights.query_state(loaded->temporary,0));
+                    const auto b=take(loaded->weights.query_state(loaded->temporary_next,0));
+                    if ((a.uses && b.state==weights::RegionState::writing) ||
+                        (b.uses && a.state==weights::RegionState::writing))
+                        CHECK(overlap_event.wait_for(std::chrono::seconds(5))==std::future_status::ready);
+                }
+                return confirm(handle,empty);
+            };
             auto result=models::edge0_35b::forward(loaded,forward,*kv,states,budget);
+            backend->confirm=confirm;
             if(!result) std::cerr<<result.error().message<<"\n";
             CHECK(result); auto& output=result.value();
             CHECK(output->completion().success);
