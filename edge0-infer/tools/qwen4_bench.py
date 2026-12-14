@@ -13,6 +13,18 @@ QUERY = 'Explain how a compiler optimizes matrix multiplication, with a worked e
 REFERENCE = [760, 1156, 16561, 25, 328, 814, 20139, 1204]
 
 
+def report_627(out):
+    text = (ROOT / 'tests/fixtures/bench/library-report-prompt-head.txt').read_text(encoding='utf-8')
+    if hashlib.sha256(text.encode()).hexdigest() != 'c012c90ed2e5a0628a95d18640709f9018700f4f1e2e68c45ab3475f7a4a61dd':
+        raise ValueError('unexpected report fixture')
+    # Drop just the final comma clause; preserve punctuation and the chat suffix.
+    text = text.rsplit('\uff0c', 1)[0] + '\u3002\n'
+    prompt = out / 'report-short.txt'
+    with prompt.open('xb') as f:
+        f.write(text.encode())
+    return prompt
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('binary', 'model', 'out'):
@@ -58,14 +70,7 @@ def main():
     a.out.mkdir(exist_ok=True)
     prompt = ROOT / 'tests/fixtures/bench/library-report-prompt-head.txt'
     if a.length_627:
-        text = prompt.read_text(encoding='utf-8')
-        if hashlib.sha256(text.encode()).hexdigest() != 'c012c90ed2e5a0628a95d18640709f9018700f4f1e2e68c45ab3475f7a4a61dd':
-            p.error('unexpected report fixture')
-        # Drop just the final comma clause; preserve punctuation and the chat suffix.
-        text = text.rsplit('\uff0c', 1)[0] + '\u3002\n'
-        prompt = a.out / 'report-short.txt'
-        with prompt.open('xb') as f:
-            f.write(text.encode())
+        prompt = report_627(a.out)
     if a.smoke:
         prompt = a.out / 'compiler.txt'
         with prompt.open('x', encoding='utf-8') as f:

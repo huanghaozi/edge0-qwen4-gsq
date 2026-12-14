@@ -66,7 +66,24 @@ EDGE0_TP_PROFILE="$PLAN" bash tools/gsq.sh run --model "$MODEL" --device cpu --t
 
 不用 CSV 时可直接添加 `--model-option tensor_parallel=head --model-option tp_threads=8`，与 `--threads` 相互独立。`EDGE0_TP_PROFILE` 只用于 `run` 和 `chat`，不可与手工 TP 参数叠加。若无稳定收益，保持关闭。脚本按名称、形状和量化格式校验选中矩阵，不能替代完整模型输出核验。v0.3.3 的等线程列没有单独的误差列，调优后仍应使用 `benchmark --tp auto --profile "$PLAN"` 对比生成 ID。
 
-发行版另有 `bash tools/gsq.sh latency "$MODEL" --ops 2 --runs 1 --tokens 8`。`ops.csv` 按 GGML 操作累计统计，`leader_ms` 包含算子内部同步，`wait_ms` 只计主线程在算子之间的屏障等待，不可当成所有线程的空闲总量。阶段按张量宽度推断，单位置预填尾和批量核验可能误分类。`--poll 0` 可对照 GGML 在图间直接休眠的效果。正式测速禁用 `--ops`，以 `summary.csv` 为准。
+发行版另有 `bash tools/gsq.sh latency "$MODEL" --ops 2 --runs 1 --tokens 8`。`ops.csv` 按 GGML 操作累计统计，`leader_ms` 包含算子内部同步，`wait_ms` 只计主线程在算子之间的屏障等待，不可当成所有线程的空闲总量。当前源码为 Qwen4 槽池三类图显式标记阶段。其他图仍按张量宽度推断，单位置预填尾和批量核验可能误分类。`--poll 0` 可对照 GGML 在图间直接休眠的效果。正式测速禁用 `--ops`，以 `summary.csv` 为准。
+
+### 实验性单位置融合（v0.3.4 之后的源码）
+
+`EDGE0_QWEN4_FUSION` 默认 `off`。`exact` 将 HC 四路门控与求和、残差注入、注意力输出门控和专家加权和分别合并，并使用 GGML 的双输入 SwiGLU。保留全部八个专家和原有累加次序，分别舍入乘法和加法。预填和双行核验仍走原图。另有 `fast` 只在大向量门控上使用七次多项式近似指数。已在真实模型上观察到贪心输出分叉，请勿将其计入等价加速或与 MTP 批量核验组合。
+
+以下命令用于带 `gsq-profile.patch` 的 Linux 包。先确认两节点均可用。每次创建新结果目录，短测对照与正式测速分开记录。默认要求严格双节点，单节点回归才加 `--split off`。
+
+```bash
+MODEL=/storage/models/gsq
+./bin/fusion-check
+bash tools/gsq.sh fusion "$MODEL" --threads 8 --slots 64
+bash tools/gsq.sh fusion "$MODEL" --threads 8 --slots 64 --length-627 --runs 3
+```
+
+`fusion` 固定实际路由、贪心、关闭 MTP，开启单位置传输缓存。先用中文提示比较输入 ID、8 个输出 ID、全部 logits 字节的 SHA-256 和 7 步逐层路由。短测开启算子统计，`QWEN4_FUSION` 每解码位置应有 241 次，TP 投影仍计入 `CUSTOM`。短测的 `phases.csv` 与 `ops.csv` 分别记录阶段和算子明细，原始日志保存在两份 `.stderr`。加 `--length-627` 后，短测通过才继续无算子插桩的 627 输入、预热 10、计时 100 对照。每次启动独立进程，逐轮反序，不清缓存。程序逐轮核对全部 111 个输出 ID、EOS 和内存账本，结果写入 `summary.json`。
+
+可用 `--tp head --tp-threads 8` 或 `--tp auto --tp-threads 8 --profile "$PLAN"` 固定两组相同的 TP 策略。两节点均有足够可用内存时，可将 `--slots 64` 换成 `--resident`，单独判断消除按需补载的效果。默认账本上限为 16,000,000,000 字节，操作系统页缓存和进程开销另计。日志、logits 和路由仅保留在本机。
 
 ### 低 CPU 利用率与专家等待
 

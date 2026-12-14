@@ -17,13 +17,14 @@ build() {
     local src=$1 dir=$2
     shift 2
     cmake -S "$src" -B "$dir" -G Ninja "${args[@]}" "$@"
-    cmake --build "$dir" -j "${JOBS:-3}" --target edge0-infer edge0-matrix-bench moe_test_exec_runtime moe_test_exec_rows moe_test_qwen4_mtp moe_test_edge0_35b_slots_config moe_test_model_slots_loading moe_test_exec_budget moe_test_weights_read_batch moe_test_edge0_35b_loading
+    cmake --build "$dir" -j "${JOBS:-3}" --target edge0-infer edge0-matrix-bench moe_test_exec_runtime moe_test_exec_rows moe_test_qwen4_mtp moe_test_qwen4_fusion moe_test_edge0_35b_slots_config moe_test_model_slots_loading moe_test_exec_budget moe_test_weights_read_batch moe_test_edge0_35b_loading
 }
 package() {
     local dir=$1 name=edge0-gsq-linux-$2
     local pkg="$work/$name"
     mkdir -p "$pkg"/{bin,tools/assets,tests/fixtures/bench,licenses}
     cp "$dir/bin/"{edge0-infer,edge0-matrix-bench} "$pkg/bin/"
+    cp "$dir/bin/moe_test_qwen4_fusion" "$pkg/bin/fusion-check"
     if [[ -f $dir/dot-check ]]; then cp "$dir/dot-check" "$dir/policy-check" "$pkg/bin/"; fi
     cp "$root/tools/"{gsq.sh,gsq_env.sh,gsq_single_node.py,qwen4_bench.py,fetch_gsq.py} "$pkg/tools/"
     cp "$root/tools/assets/"{qwen4_gsq,asset_common,check_assets,format_gguf}.py "$pkg/tools/assets/"
@@ -44,7 +45,7 @@ mkdir "$work/src"
 cp -R "$root"/{cmake,src,tools,third_party,include,tests,examples,CMakeLists.txt} "$work/src/"
 patch --batch -d "$work/src" -p1 < "$root/tools/gsq-profile.patch"
 build "$work/src" "$work/base" -DCMAKE_C_FLAGS="-DGGML_GSQ_PROFILE=1 $(if [[ $arch == x86_64 ]]; then echo -march=x86-64-v3; fi)"
-ctest --test-dir "$work/base" -R '^(moe_test_exec_runtime|moe_test_exec_rows|moe_test_qwen4_mtp|moe_test_edge0_35b_slots_config|moe_test_model_slots_loading|moe_test_exec_budget|moe_test_weights_read_batch|moe_test_edge0_35b_estimate)$' --no-tests=error --output-on-failure
+ctest --test-dir "$work/base" -R '^(moe_test_exec_runtime|moe_test_exec_rows|moe_test_qwen4_mtp|moe_test_qwen4_fusion|moe_test_edge0_35b_slots_config|moe_test_model_slots_loading|moe_test_exec_budget|moe_test_weights_read_batch|moe_test_edge0_35b_estimate)$' --no-tests=error --output-on-failure
 "$work/base/bin/edge0-infer" info --verbose --probe
 python3 -S "$root/tools/assets/qwen4_gsq.py" --help
 package "$work/base" "$arch"
@@ -60,6 +61,7 @@ if [[ $arch == aarch64 ]]; then
         "$work/n2/dot-check"
         "$work/n2/policy-check"
         "$work/n2/bin/moe_test_exec_rows"
+        "$work/n2/bin/moe_test_qwen4_fusion"
     fi
     package "$work/n2" neoverse-n2
 fi

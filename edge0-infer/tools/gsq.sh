@@ -11,6 +11,7 @@ case ${1:-} in
         fi
         exec "$bin/edge0-infer" "$@" ;;
     tune) shift; exec python3 "$here/validation/tp_profile.py" "$@" ;;
+    fusion) shift; exec python3 "$here/validation/fusion_ab.py" --binary "$bin/edge0-infer" "$@" ;;
     latency) shift; exec python3 "$here/validation/slot_latency.py" --binary "$bin/edge0-infer" "$@" ;;
     assemble) shift; exec python3 "$here/assets/qwen4_gsq.py" "$@" ;;
     verify) shift; exec python3 "$here/assets/check_assets.py" check "$@" ;;

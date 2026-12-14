@@ -118,7 +118,7 @@ std::shared_ptr<weights::Storage> qwen4_prefill_bank(model::LoadedModel& model,
 }
 
 Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr<model::LoadedModel>& model,
-    const ForwardRequest& r,session::KVCache& kv,session::StateStore& states,exec::Budget& budget) {
+    const ForwardRequest& r,session::KVCache& kv,session::StateStore& states,exec::Budget& budget,fusion::Mode fuse) {
     Timing timing(r);
     auto result=std::make_unique<ResultOwner>();
     result->model=model; result->allow_logits=r.retain_logits; result->completed.success=true;
@@ -137,6 +137,9 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
         timing.add(timing.values.input_seconds,timing.started);
         const auto& backend=in.backend;
         const auto n=in.n;
+        // One named node per slot graph. A one-position prefill tail and most
+        // DeltaNet segments cannot be classified from input shapes alone.
+        const char* phase_name=in.decode ? "gsq.decode" : "gsq.prefill";
         const auto eps=float(model->assets.definition.numeric_parameters.at("qwen4exp.attention.layer_norm_rms_epsilon"));
         std::shared_ptr<PrerouterState> state;
         std::optional<Qwen4Predict> pred;
@@ -160,7 +163,9 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
         const auto builder=[&](size_t nodes=1024) {
             auto graph=take(exec::create_graph(budget,backend,r.phase,nodes));
             check(graph->set_token_count(n));
-            return Builder{model,graph,graph->context(),r,kv,states,{}, {},n,eps,nullptr,nullptr,nullptr,{}, {}};
+            Builder b{model,graph,graph->context(),r,kv,states,{}, {},n,eps,nullptr,nullptr,nullptr,{}, {}};
+            b.fuse=fuse;
+            return b;
         };
         const auto retain=[&](Builder& b,ggml_tensor* t,Transfer& out) {
             if(!out) out=take(exec::allocate_state_storage(budget,backend,{t->type,{t->ne[0],t->ne[1],t->ne[2]}},exec::Purpose::transfer));
@@ -229,6 +234,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
                 mix=b.hc_mix(x,pre+"hc_ffn");
                 const auto route=b.route(mix.first,l);
                 auto* ids=ggml_cont(c,route.first); check(b.graph->output(ids));
+                ggml_set_name(ids,phase_name);
                 auto* head=pred?pred->build(b,l,mix.first,ids):nullptr;
                 retain(b,x,attended); retain(b,mix.first,input);
                 retain(b,mix.second,inject); retain(b,route.second,scores);
@@ -300,6 +306,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
                 }
                 auto* mapped=take(b.graph->input("slots",{GGML_TYPE_I32,{8,n}}));
                 auto* ffn=b.ffn(take(b.graph->bind_states(input)),l,mapped,take(b.graph->bind_states(scores)));
+                ggml_set_name(ffn,phase_name);
                 auto* x=b.hc_combine(take(b.graph->bind_states(attended)),ffn,take(b.graph->bind_states(inject)));
                 retain(b,b.observe(x,"l_out",l),lane.residual);
                 residual=lane.residual;
@@ -326,6 +333,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
         exec::NumaAllocation placement(model->numa,39);
         auto b=builder(); auto* c=b.c;
         auto* flat=b.observe(ggml_reshape_2d(c,take(b.graph->bind_states(residual)),8192,n),"h_nextn");
+        ggml_set_name(flat,phase_name);
         auto* idx=take(b.graph->input("outputs",{GGML_TYPE_I32,{int64_t(in.outputs.size())}}));
         auto* x=ggml_reshape_3d(c,ggml_get_rows(c,flat,idx),2048,4,in.outputs.size());
         auto* out=b.observe(b.hc_mix(x,"output_hc",true).first,"result_norm");

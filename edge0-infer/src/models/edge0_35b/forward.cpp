@@ -1,5 +1,6 @@
 // Modified for the independent Qwen4 GSQ CPU port; see repository NOTICE.
 #include "models/edge0_35b/compute.h"
+#include "models/edge0_35b/qwen4_fusion.h"
 #include "models/edge0_35b/assets.h"
 #include "model/loading.h"
 #include "exec/numa.h"
@@ -142,6 +143,7 @@ struct Builder {
     std::vector<HeadOutput> heads = {};
     std::vector<std::pair<int,ggml_tensor*>> trace_routes = {};
     ggml_tensor* identity = nullptr;
+    fusion::Mode fuse = fusion::Mode::off;
     std::int64_t p(const char* key) { return model->assets.definition.parameters.at(key); }
     ggml_tensor* weight(const std::string& name, const std::string& role="base") {
         const auto id=role+":"+name;
@@ -196,12 +198,15 @@ struct Builder {
             inject=ggml_cont(c,ggml_view_2d(c,low,h,nt,low->nb[1],rank*sizeof(float)));
             low=ggml_cont(c,ggml_view_2d(c,low,rank,nt,low->nb[1],0));
         }
-        auto* g=ggml_mul(c,xn,ggml_sigmoid(c,mm(prefix+"_up.weight",ggml_silu(c,low))));
+        auto* logits=mm(prefix+"_up.weight",ggml_silu(c,low));
+        if(fuse!=fusion::Mode::off) return {fusion::mix(c,xn,logits,fuse),inject};
+        auto* g=ggml_mul(c,xn,ggml_sigmoid(c,logits));
         auto* sum=ggml_cont(c,ggml_view_2d(c,g,e,nt,g->nb[1],0));
         for(int i=1;i<h;i++) sum=ggml_add(c,sum,ggml_view_2d(c,g,e,nt,g->nb[1],i*e*sizeof(float)));
         return {ggml_scale(c,sum,1.f/h),inject};
     }
     ggml_tensor* hc_combine(ggml_tensor* x,ggml_tensor* y,ggml_tensor* inject) {
+        if(fuse!=fusion::Mode::off) return fusion::combine(c,x,y,inject);
         auto* v=ggml_repeat(c,ggml_reshape_3d(c,y,x->ne[0],1,n),x);
         auto* scale=ggml_reshape_3d(c,ggml_scale(c,ggml_sigmoid(c,inject),2.f),1,x->ne[1],n);
         return ggml_add(c,x,ggml_mul(c,v,scale));
@@ -326,8 +331,9 @@ struct Builder {
             }
         }
         attn=ggml_reshape_2d(c,attn,d*h,n);
-        gate=ggml_sigmoid(c,ggml_cont_2d(c,gate,d*h,n));
-        return observe(mm(prefix+"attn_output.weight",ggml_mul(c,attn,gate)),"attn_output",layer);
+        gate=ggml_cont_2d(c,gate,d*h,n);
+        auto* gated=fuse!=fusion::Mode::off ? fusion::gate(c,attn,gate,fuse) : ggml_mul(c,attn,ggml_sigmoid(c,gate));
+        return observe(mm(prefix+"attn_output.weight",gated),"attn_output",layer);
     }
     // llama.cpp 7ab4ee7 src/models/qwen3next.cpp: build_qkvz,
     // build_layer_attn_linear; src/models/delta-net-base.cpp: build_conv_state,
@@ -380,7 +386,9 @@ struct Builder {
         auto* next=ggml_view_3d(c,combined,d,d,hv,d*sizeof(float),d*d*sizeof(float),d*hv*n*sizeof(float));
         take(graph->bind_state_write(state->recurrent,ggml_cpy(c,next,oldstate)));
         updated.push_back("deltanet."+std::to_string(layer));
-        auto* gated=ggml_mul(c,norm(output,prefix+"ssm_norm.weight"),qwen4()?ggml_sigmoid(c,z):ggml_silu(c,z));
+        auto* normalized=norm(output,prefix+"ssm_norm.weight");
+        auto* gated=fuse!=fusion::Mode::off ? fusion::gate(c,normalized,z,fuse)
+            : ggml_mul(c,normalized,qwen4()?ggml_sigmoid(c,z):ggml_silu(c,z));
         return observe(mm(prefix+"ssm_out.weight",ggml_reshape_2d(c,gated,d*hv,n)),"linear_attn_out",layer);
     }
     // llama.cpp 7ab4ee7 src/llama-graph.cpp: build_moe_ffn;
@@ -430,12 +438,19 @@ struct Builder {
         auto* input=ggml_reshape_3d(c,x,embedding,1,n);
         auto* gate=mm(prefix+"ffn_gate_exps.weight",input,ids);
         auto* up=mm(prefix+"ffn_up_exps.weight",input,ids);
-        auto* down=mm(prefix+"ffn_down_exps.weight",ggml_mul(c,ggml_silu(c,gate),up),ids);
-        down=ggml_mul(c,down,ggml_reshape_3d(c,weights,1,top,n));
-        auto* sum=ggml_view_2d(c,down,embedding,n,down->nb[2],0);
-        for(std::int64_t i=1;i<top;++i) sum=ggml_add(c,sum,ggml_view_2d(c,down,embedding,n,down->nb[2],i*down->nb[1]));
+        auto swiglu=[&](ggml_tensor* a,ggml_tensor* b) {
+            return fuse!=fusion::Mode::off ? ggml_swiglu_split(c,a,b) : ggml_mul(c,ggml_silu(c,a),b);
+        };
+        auto* down=mm(prefix+"ffn_down_exps.weight",swiglu(gate,up),ids);
+        ggml_tensor* sum;
+        if(fuse!=fusion::Mode::off) sum=fusion::experts(c,down,weights);
+        else {
+            down=ggml_mul(c,down,ggml_reshape_3d(c,weights,1,top,n));
+            sum=ggml_view_2d(c,down,embedding,n,down->nb[2],0);
+            for(std::int64_t i=1;i<top;++i) sum=ggml_add(c,sum,ggml_view_2d(c,down,embedding,n,down->nb[2],i*down->nb[1]));
+        }
         observe(sum,"ffn_moe_out",layer);
-        auto* shared=mm(prefix+"ffn_down_shexp.weight",ggml_mul(c,ggml_silu(c,mm(prefix+"ffn_gate_shexp.weight",x)),mm(prefix+"ffn_up_shexp.weight",x)));
+        auto* shared=mm(prefix+"ffn_down_shexp.weight",swiglu(mm(prefix+"ffn_gate_shexp.weight",x),mm(prefix+"ffn_up_shexp.weight",x)));
         shared=observe(ggml_mul(c,shared,ggml_sigmoid(c,mm(prefix+"ffn_gate_inp_shexp.weight",x))),"ffn_shexp_gated",layer);
         return observe(ggml_add(c,sum,shared),"ffn_out",layer);
     }
@@ -458,7 +473,20 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
     const ForwardRequest& r,session::KVCache& kv,session::StateStore& states,exec::Budget& budget) {
     Timing timing(r);
     try {
-        if(model->options.at("experts")=="slots") return forward_qwen4_slots(model,r,kv,states,budget);
+        auto fuse=fusion::Mode::off;
+        if(const char* setting=std::getenv("EDGE0_QWEN4_FUSION"); setting && *setting) {
+            const std::string mode(setting);
+            if(mode=="exact") fuse=fusion::Mode::exact;
+            else if(mode=="fast") fuse=fusion::Mode::fast;
+            else if(mode!="off") throw Error{ErrorCategory::invalid_argument,"EDGE0_QWEN4_FUSION expects off, exact or fast"};
+        }
+        // A two-row MTP verifier still uses the original sigmoid. Mixing the
+        // approximation with serial replay would invalidate its logit audit.
+        const char* batch=std::getenv("EDGE0_MTP_BATCH");
+        if(fuse==fusion::Mode::fast && batch && batch[0]=='1')
+            throw Error{ErrorCategory::invalid_argument,"Fast Qwen4 fusion is incompatible with MTP batch verification"};
+        if(r.phase!=exec::Phase::decode || r.step.n!=1) fuse=fusion::Mode::off;
+        if(model->options.at("experts")=="slots") return forward_qwen4_slots(model,r,kv,states,budget,fuse);
         const auto& d=model->assets.definition;
         const auto& [backend,n,e,outputs,pos,mask,length,groups,starts,pool_mask,tail,embeddings,last,decode,cancel]=
             Qwen4Inputs(model,r,kv,states);
@@ -491,6 +519,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
             auto* positions=attn?take(graph->input("positions",{GGML_TYPE_I32,{n}})):nullptr;
             auto* causal=attn?take(graph->input("mask",{GGML_TYPE_F16,{length,n}})):nullptr;
             Builder b{model,graph,c,r,kv,states,{}, {},n,float(d.numeric_parameters.at("qwen4exp.attention.layer_norm_rms_epsilon")),positions,causal,nullptr,{}, {}};
+            b.fuse=fuse;
             ggml_tensor* x;
             if(!first) {
                 auto* tokens=take(graph->input("tokens",{GGML_TYPE_I32,{n}}));
