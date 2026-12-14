@@ -57,6 +57,8 @@ package() {
     "$pkg/tablet.sh" turbo-profile --perf --dry-run
     "$pkg/tablet.sh" turbo-quality --dry-run
     "$pkg/tablet.sh" full --dry-run
+    "$pkg/tablet.sh" full-check --dry-run
+    "$pkg/tablet.sh" full-quality --dry-run
     "$pkg/tablet.sh" full-profile --perf --dry-run
     "$pkg/tablet.sh" ple-q8 --dry-run
     python3 -B -S -m unittest discover -s "$pkg/tools/validation" -p 'test_tablet*.py' -q

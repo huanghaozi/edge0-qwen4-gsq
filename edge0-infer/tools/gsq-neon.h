@@ -100,3 +100,38 @@ void gsq_q5_neon(int n, float * out, size_t bs, const void * vx, size_t bx,
                         const void * vy, size_t by, int nrc) {
     gsq_q5_dot(n, out, bs, vx, bx, vy, by, nrc, true);
 }
+
+
+// Q8_K activation packs. The sign of the first absolute maximum matters.
+// Fall back on opposite-sign ties, all zero or non-finite values. For other
+// blocks FCVTNS matches the reference nearest_int under round-to-nearest-even.
+bool gsq_pack_k(const float *, void *, int64_t);
+bool gsq_pack_k(const float * x, void * dest, int64_t k) {
+    block_q8_K * y = dest;
+    if (k%QK_K) return false;
+    for (int64_t i=0; i<k/QK_K; ++i, x+=QK_K) {
+        float32x4_t hi0 = vdupq_n_f32(0), hi1 = hi0;
+        float32x4_t lo0 = hi0, lo1 = hi0;
+        for (int j=0; j<QK_K; j+=8) {
+            const float32x4_t v = vld1q_f32(x+j), u = vld1q_f32(x+j+4);
+            hi0 = vmaxq_f32(hi0,v); hi1 = vmaxq_f32(hi1,u);
+            lo0 = vminq_f32(lo0,v); lo1 = vminq_f32(lo1,u);
+        }
+        const float hi = vmaxvq_f32(vmaxq_f32(hi0,hi1));
+        const float lo = vminvq_f32(vminq_f32(lo0,lo1));
+        if (hi == -lo || !isfinite(hi) || !isfinite(lo)) return false;
+        const float inv = -127.0f / (hi > -lo ? hi : lo);
+        if (!isfinite(inv)) return false;
+        y[i].d = 1.0f / inv;
+        for (int j=0; j<QK_K; j+=16) {
+            const int16x4_t a = vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x+j),inv)));
+            const int16x4_t b = vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x+j+4),inv)));
+            const int16x4_t c = vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x+j+8),inv)));
+            const int16x4_t d = vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x+j+12),inv)));
+            const int8x16_t q = vcombine_s8(vmovn_s16(vcombine_s16(a,b)),vmovn_s16(vcombine_s16(c,d)));
+            vst1q_s8(y[i].qs+j,q);
+            y[i].bsums[j/16] = vaddlvq_s8(q);
+        }
+    }
+    return true;
+}

@@ -1,10 +1,10 @@
-# v0.3.10 平板单会话推理与实测
+# v0.3.11 平板单会话推理与实测
 
 优先用 `full-run`。模型从全部 256 个候选中逐层选 8 个路由专家，完整计算 248,320 项输出。共享专家、40 层和原有主权重都保留。默认读取指定目录的真实 PLE，支持 F16 或 Q8_0。单会话解码目标是每步 100 毫秒，双 N2 的 20 tok/s 另测。
 
 ## 开始
 
-骁龙平板的 Linux 环境使用 [通用 aarch64 离线包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/download/v0.3.10/edge0-gsq-linux-aarch64.tar.gz)。解压后从含有 `tablet.sh` 的目录运行。需要 glibc 2.35+、Bash、Python 3.10+ 标准库和支持 FP16、DOTPROD 的 ARMv8.2-A CPU。原生 Android 的 Bionic 环境无法直接运行该包。在已有的 Debian 环境中使用普通用户即可。
+骁龙平板的 Linux 环境使用 [通用 aarch64 离线包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/download/v0.3.11/edge0-gsq-linux-aarch64.tar.gz)。解压后从含有 `tablet.sh` 的目录运行。需要 glibc 2.35+、Bash、Python 3.10+ 标准库和支持 FP16、DOTPROD 的 ARMv8.2-A CPU。原生 Android 的 Bionic 环境无法直接运行该包。在已有的 Debian 环境中使用普通用户即可。
 
 默认模型目录为 `/storage/models/gsq`，也可设置 `MODEL` 或直接加 `--model 已组装目录`。目录内需要 `assets.tsv`、`base.gguf` 和真实的 `ple.gguf`，装配与校验见 README。平板临时目录默认 `/var/tmp`，可用 `EDGE0_TMPDIR` 指定已有的可写绝对目录。
 
@@ -25,11 +25,13 @@
 
 ### 执行和测量
 
+v0.3.11 在通用 ARM 包的单词元路径上增加了 Q8_K 激活量化的 NEON 实现。它与可选的 PLE 表量化相互独立。每 256 个激活按带符号绝对峰值确定缩放，按最近偶数取整，同时计算 16 项分组和。异号峰值并列、全零或非有限值回退到原实现。用 `bash tablet.sh neon` 可运行 1,024 组量化验证与并列回退检查。
+
 - `full` 使用文件映射访问专家。16 GB 预算计入整个映射，实际驻留量由系统页缓存决定。优先将主权重置于平板内部原生文件系统。嵌套磁盘镜像、存储拥塞和应用占用会影响缺页延迟。内存不足可退回原来的 `run` 槽模式。
 - 确定真实路由后并行提示读取 gate、up、down，系统可忽略提示。前 2,051 个位置内的单词元解码复用整图，按当前位置写索引与 KV 并更新有效长度。进入稀疏索引区间、双 NUMA、调试观察和不支持的配置退回分段执行。提示词预填充仍单独运行。
 - 八核默认按 CPU 0 至 7 分配 10、10、10、10、10、10、24、24 份矩阵行。支持 `--shares equal`、`--no-hint`、`--no-plan` 分别对照均分、关闭预读、关闭整图复用。其它核心布局用 `--cpus` 和 `--shares` 指定。执行脚本不改频率或温控。
 - `full` 关闭探针，单请求 627 个输入，首个输出后预热 10 步、计时 100 步。核实全部 111 个生成 ID。预填充、模型加载另计。看 `bench.csv`、`freq.csv` 和 `answer.txt`。诊断看 `phases.csv`、`ops.csv`、`sync.csv`、`workers.csv`。屏障占比以全线程累计 CPU 时间为分母，不能直接当作可节省的墙钟时间。
-- 所有日志按单次运行保存在本机独立目录。原始日志、回放和输出可能包含问题、词元和回答，请勿直接公开。新版本结果见 [发布说明](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/tag/v0.3.10)。
+- 所有日志按单次运行保存在本机独立目录。原始日志、回放和输出可能包含问题、词元和回答，请勿直接公开。新版本结果见 [发布说明](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/tag/v0.3.11)。
 
 ### 本地小样本对照
 

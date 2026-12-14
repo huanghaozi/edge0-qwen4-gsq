@@ -23,6 +23,30 @@ static double timing(dot_fn fn, int loops, int k, const uint8_t * x, size_t stri
 int main(int argc, char ** argv) {
     const int loops = argc > 1 ? atoi(argv[1]) : 0;
     if (loops < 0 || loops > 10000) return 2;
+    for (int trial=0; trial<1024; ++trial) {
+        float data[QK_K];
+        const float peak = trial%2 ? -127.0f : 127.0f;
+        const float amp = trial<512 ? 1.f : 0.1f/(trial-511);
+        for (int j=0; j<QK_K; j++) data[j] = ((int)next8()-128)*0.5f*amp;
+        data[trial%QK_K] = peak*amp;
+        block_q8_K packed;
+        if (!gsq_pack_k(data, &packed, QK_K)) return 5;
+        const float inv = -127.f/(peak*amp);
+        if (packed.d != 1.f/inv) return 6;
+        for (int g=0; g<QK_K/16; ++g) {
+            int sum=0;
+            for (int j=g*16; j<g*16+16; ++j) {
+                int code = (int)nearbyintf(data[j]*inv);
+                if (code != packed.qs[j]) return 7;
+                sum += code;
+            }
+            if (sum != packed.bsums[g]) return 8;
+        }
+        data[(trial+1)%QK_K] = -peak*amp;
+        if (gsq_pack_k(data, &packed, QK_K)) return 9;
+    }
+    puts("Q8_K: 1024 blocks and tie fallbacks passed");
+
     for (int k=64; k<=8192; k*=2) {
         block_q8_0 data[5][256];
         for (int trial=0; trial<64; ++trial) {
