@@ -4,6 +4,7 @@
 #include "platform/mapping.h"
 #include "ggml-backend.h"
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <cstring>
 #include <vector>
@@ -20,7 +21,7 @@ struct Registry {
     std::map<std::uint64_t, std::weak_ptr<Storage>> storages;
     std::map<std::string, std::pair<std::uint64_t, std::size_t>> ids;
     // Concurrent first opens converge on one file and identity.
-    std::map<std::pair<std::string,ReadMode>,std::pair<std::shared_ptr<platform::ReadFile>,platform::FileIdentity>> files;
+    std::map<std::pair<std::string,ReadMode>,std::shared_ptr<platform::ReadFile>> files;
 
 };
 class Usage final : public exec::Use {
@@ -95,10 +96,38 @@ LoaderLane::~LoaderLane() {
     { std::lock_guard<std::mutex> lock(mutex_); stopping_ = true; }
     ready_.notify_all(); for (auto& worker : workers_) worker.join();
 }
-void LoaderLane::submit(const Write* owner, Priority priority, std::function<void()> run) {
-    { std::lock_guard<std::mutex> lock(mutex_);
-      (priority == Priority::urgent ? urgent_ : background_).push_back({owner, std::move(run)}); }
-    ready_.notify_one();
+void LoaderLane::submit(Priority priority, std::list<Job>&& jobs) {
+    const auto wake = std::min(jobs.size(), workers_.size());
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& queue = priority == Priority::urgent ? urgent_ : background_;
+        queue.splice(queue.end(), jobs);
+    }
+    for (std::size_t i = 0; i < wake; ++i) ready_.notify_one();
+}
+Result<std::shared_ptr<platform::ReadFile>> Weights::indexed_rows(const std::string& path) {
+    std::lock_guard<std::mutex> lock(row_mutex_);
+    if (!row_file_) {
+        auto opened=platform::ReadFile::open(path);
+        if(!opened) return opened.error();
+        row_path_=path;
+        row_file_=std::move(opened.value());
+    }
+    if(path!=row_path_) return Error{ErrorCategory::conflict,"Indexed row source changed"};
+    return row_file_;
+}
+
+std::size_t Weights::model_loader_threads(bool strict_numa) {
+#ifdef __linux__
+    if (strict_numa) {
+        const char* value = std::getenv("EDGE0_NUMA_READERS_PER_NODE");
+        const auto readers = value && value[0] >= '1' && value[0] <= '8' && !value[1] ? value[0] - '0' : 4;
+        return 2 * static_cast<std::size_t>(readers);
+    }
+#else
+    (void)strict_numa;
+#endif
+    return 4;
 }
 Weights::Weights(exec::Budget budget, std::size_t threads, bool strict_numa)
     : budget_(std::move(budget)), registry_(std::make_shared<Registry>()),
@@ -206,7 +235,6 @@ Result<std::shared_ptr<Write>> Weights::begin_write(const std::shared_ptr<Storag
         std::size_t index;
         if(found==selected_files.end()) {
             std::shared_ptr<platform::ReadFile> file;
-            platform::FileIdentity identity{};
             {
                 std::unique_lock<std::mutex> lock(registry_->mutex);
                 auto cached=registry_->files.find(key);
@@ -214,16 +242,15 @@ Result<std::shared_ptr<Write>> Weights::begin_write(const std::shared_ptr<Storag
                     // A slow open/stat must not block another lane's submission or publication.
                     lock.unlock();
                     auto opened=platform::ReadFile::open(key.first,key.second);if(!opened) return opened.error();
-                    auto opened_identity=opened.value()->identity();if(!opened_identity) return opened_identity.error();
                     lock.lock();
-                    cached=registry_->files.emplace(key,std::make_pair(opened.value(),opened_identity.value())).first;
+                    cached=registry_->files.emplace(key,opened.value()).first;
                 }
-                file=cached->second.first;identity=cached->second.second;
+                file=cached->second;
             }
             index=write->files_.size();selected_files.emplace(key,index);
-            write->files_.push_back(file);write->identities_.push_back(identity);
+            write->files_.push_back(std::move(file));
         } else index=found->second;
-        const auto& identity=write->identities_[index];
+        const auto& identity=write->files_[index]->opening_identity();
         if(item.source.offset>identity.size || item.source.bytes>identity.size-item.source.offset)
             return invalid("Weight source slice out of bounds");
         write->item_files_.push_back(index);
@@ -316,21 +343,23 @@ exec::Status Weights::fill_regions(const std::shared_ptr<Write>& write, Priority
         }
     }
     std::stable_sort(parts.begin(),parts.end(),[](const Part& a,const Part& b) { return std::tie(a.file,a.offset)<std::tie(b.file,b.offset); });
+    std::list<LoaderLane::Job> jobs;
     for(std::size_t begin=0;begin<parts.size();) {
         auto end=begin+1;std::size_t bytes=parts[begin].bytes;
         while(end<parts.size() && end-begin<maximum_segments && parts[end].file==parts[begin].file &&
               parts[end].offset==parts[end-1].offset+parts[end-1].bytes && parts[end].bytes<=maximum_bytes-bytes) {
             bytes+=parts[end].bytes;++end;
         }
-        const auto file=write->files_[parts[begin].file];const auto identity=write->identities_[parts[begin].file];
+        const auto file=write->files_[parts[begin].file];
         const auto offset=parts[begin].offset;
         std::vector<Part> slice(parts.begin()+static_cast<std::ptrdiff_t>(begin), parts.begin()+static_cast<std::ptrdiff_t>(end));
         std::vector<std::size_t> regions;
         for (const auto& part : slice) if (part.first) regions.push_back(write->items_[part.item].region);
         const auto hook=before_read;
         // Retain allocation and source until completion, without retaining the transaction.
-        auto task=std::make_shared<std::packaged_task<exec::Status()>>([this,file,identity,offset,slice,regions,hook,allocation,staged,node=lane.node]() -> exec::Status {
+        auto task=std::make_shared<std::packaged_task<exec::Status()>>([this,file,offset,slice=std::move(slice),regions=std::move(regions),hook,allocation,staged,node=lane.node]() -> exec::Status {
             (void)allocation;
+            const auto& identity=file->opening_identity();
             for(auto region:regions) { if(hook) hook(region);++reads_; }
             if (!staged) {
                 std::vector<platform::ReadTarget> targets;
@@ -363,19 +392,20 @@ exec::Status Weights::fill_regions(const std::shared_ptr<Write>& write, Priority
             return exec::Status{};
         });
         write->futures_.push_back(task->get_future());
-        lane.submit(write.get(), priority, [task] { (*task)(); });
+        jobs.push_back({write.get(), [task] { (*task)(); }});
         begin=end;
+        // Dispatch a whole demand wave, but start large resident loads incrementally.
+        if (jobs.size() == 32 || begin == parts.size()) lane.submit(priority, std::move(jobs));
     }
     return {};
 }
 void LoaderLane::promote(const Write* owner) {
-    { std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     for(auto it=background_.begin();it!=background_.end();) {
-        if(it->owner==owner) { urgent_.push_back(std::move(*it)); it=background_.erase(it); }
+        if(it->owner==owner) urgent_.splice(urgent_.end(), background_, it++);
         else ++it;
     }
-    }
-    ready_.notify_all();
+    // Submission already woke workers; promotion only changes dequeue order.
 }
 exec::Status Weights::promote(const std::shared_ptr<Write>& write) {
     if(!write || !write->storage_ || write->storage_->registry_!=registry_) return invalid("Wrong write");

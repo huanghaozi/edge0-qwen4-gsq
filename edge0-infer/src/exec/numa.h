@@ -22,6 +22,8 @@ public:
     Status bind_loader_thread() const;
     ggml_backend_buffer_type_t buffer_type() const;
     Error allocation_error() const;
+    Result<std::shared_ptr<NumaWorkspace>> allocate_graph(Budget&, const std::string& device,
+                                                         ggml_cgraph*, ggml_gallocr_t&);
     Result<ggml_status> compute(const Backend&, ggml_cgraph*, ggml_cgraph* empty);
     bool matches(const std::shared_ptr<Backend>&) const;
 private:

@@ -6,6 +6,7 @@ struct DecodeTiming {
     double binding_seconds = 0;
     double total_seconds = 0;
     std::size_t segments = 0;
+    double input_seconds = 0;
 };
 struct TimingDistribution {
     double median_seconds = 0, p95_seconds = 0, maximum_seconds = 0;

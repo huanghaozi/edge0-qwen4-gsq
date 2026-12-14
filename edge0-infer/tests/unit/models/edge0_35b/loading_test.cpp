@@ -25,6 +25,40 @@ int main(int argc, char** argv) {
     }
     CHECK(budget.current() == 0);
     {
+        using models::edge0_35b::slot_transfers;
+        session::StateStore states, other;
+        const exec::Layout layout{GGML_TYPE_F32,{1}};
+        std::weak_ptr<exec::StateStorage> owner;
+        for (float value : {3.f, -7.f}) {
+            auto cache=take(slot_transfers(states,true,backend,{}));
+            CHECK(cache != take(slot_transfers(other,true,backend,{})));
+            auto& residual=cache->lanes[0].residual;
+            if (value==3.f) {
+                residual=take(exec::allocate_state_storage(budget,backend,layout,exec::Purpose::transfer));
+                owner=residual;
+            } else CHECK(residual && owner.lock()==residual);
+            CHECK(!cache->lanes[1].residual);
+            auto graph=take(exec::create_graph(budget,backend,exec::Phase::decode,128));
+            CHECK(!graph->set_token_count(1));
+            auto* input=take(graph->input("x",layout));
+            CHECK(!graph->retain_output(input,residual));
+            auto plan=take(exec::build_plan(graph));
+            CHECK(!plan->set_inputs("x",&value,sizeof(value)));
+            CHECK(!plan->submit());
+            CHECK(take(plan->collect_completion()).success);
+            CHECK(!plan->end_observation());
+            CHECK(!plan->release_plan());
+            float output=0;
+            ggml_backend_tensor_get(residual->tensor(),&output,0,sizeof(output));
+            CHECK(output==value && budget.current(exec::Purpose::workspace)==0);
+        }
+        CHECK(!owner.expired());
+        CHECK(!take(slot_transfers(states,false,backend,{})));
+        CHECK(owner.expired() && budget.current()==0);
+        auto first=take(slot_transfers(states,true,backend,{}));
+        CHECK(first!=take(slot_transfers(states,true,test::backend(argc,argv),{})));
+    }
+    {
         // Resident packing: each part stays within the buffer limit, order and ids are kept,
         // and a single tensor above the limit is refused.
         auto* type = ggml_backend_get_default_buffer_type(backend->handle());

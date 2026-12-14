@@ -17,8 +17,59 @@
 #include <limits>
 #include <sstream>
 #include <iomanip>
+#include <ctime>
+#include <chrono>
 
 namespace cli {
+namespace {
+struct Usage {
+    std::chrono::steady_clock::time_point wall=std::chrono::steady_clock::now();
+    std::clock_t cpu=std::clock();
+    long long bytes=-1;
+    long long minor=-1,major=-1,runqueue=-1;
+    Usage() {
+#ifdef __linux__
+        std::ifstream f("/proc/self/io");
+        std::string key; long long n;
+        while(f>>key>>n) if(key=="read_bytes:") {bytes=n;break;}
+        std::ifstream stat("/proc/self/stat");
+        std::string line;
+        if(std::getline(stat,line) && line.rfind(')')!=std::string::npos) {
+            std::istringstream fields(line.substr(line.rfind(')')+1));
+            for(int i=3;i<10;++i) fields>>key;
+            long long a,b;
+            if(fields>>a>>key>>b) { minor=a;major=b; }
+        }
+        // Run queue delay of this calling thread, not time blocked on disk or futex.
+        std::ifstream sched("/proc/thread-self/schedstat");
+        long long delay;
+        if(sched>>key>>delay) runqueue=delay;
+#endif
+    }
+};
+void profile(const char* phase, const std::vector<edge0::DecodeTiming>& steps, const Usage& start,const Usage& end) {
+    if(steps.empty()) return;
+    double input=0,load=0,compute=0,total=0;
+    std::size_t segments=0;
+    for(const auto& s:steps) {
+        input+=s.input_seconds; load+=s.wait_seconds+s.prepare_seconds; compute+=s.submit_seconds;
+        total+=s.total_seconds; segments+=s.segments;
+    }
+    const double wall=std::chrono::duration<double>(end.wall-start.wall).count();
+    std::ostringstream line;
+    line<<std::fixed<<std::setprecision(4)<<"GSQ_PROFILE phase="<<phase<<" steps="<<steps.size()<<" segments="<<segments
+        <<" wall_s="<<wall<<" inputs_ple_s="<<input<<" expert_load_s="<<load<<" graph_execute_s="<<compute
+        <<" other_forward_s="<<total-input-load-compute;
+#ifdef __linux__
+    if(wall>0 && start.cpu>=0 && end.cpu>=start.cpu)
+        line<<" avg_cpu_cores="<<double(end.cpu-start.cpu)/CLOCKS_PER_SEC/wall;
+    if(start.bytes>=0 && end.bytes>=start.bytes) line<<" storage_read_bytes="<<end.bytes-start.bytes;
+    if(start.minor>=0 && end.minor>=start.minor) line<<" minor_faults="<<end.minor-start.minor<<" major_faults="<<end.major-start.major;
+    if(start.runqueue>=0 && end.runqueue>=start.runqueue) line<<" caller_runqueue_s="<<(end.runqueue-start.runqueue)*1e-9;
+#endif
+    std::cerr<<line.str()<<'\n';
+}
+}
 void finish_thinking(bool&);
 std::optional<edge0::Error> output_event(const edge0::OutputEvent&,bool&,bool);
 const char* sampling_help();
@@ -310,11 +361,16 @@ int run_command(int argc,char** argv) {
         auto configuration=take(edge0::resolve_generation_configuration(model));
         edge0::GenerationCheckResult generated;
         bool thinking_open=false;
-        auto receive=[&](const edge0::OutputEvent& event) {return cli::output_event(event,thinking_open,true);};
+        std::optional<cli::Usage> begin,first;
+        auto receive=[&](const edge0::OutputEvent& event) {
+            if(verbose && !first) first.emplace();
+            return cli::output_event(event,thinking_open,true);
+        };
         edge0::GenerationCheckOptions checking;checking.fresh_graphs=fresh;checking.retain_logits=!out.empty();checking.route_trace=route_trace;checking.skip_checkpoint_restore=skip_restore;checking.skip_block_rollback=skip_rollback;
         if(!route_trace.empty()) { std::ofstream trace(route_trace); if(!trace) throw std::runtime_error("Cannot open route trace"); }
         if(!turns_file.empty() || !replay_file.empty())
             return run_turns(turns_file,replay_file,out,session,model,runtime,configuration,overrides,checking);
+        if(verbose) { checking.breakdown=true; begin.emplace(); }
         if(has_user) {
             edge0::ChatInput chat;
             if(!system.empty())chat.messages.push_back({"system",system});
@@ -324,6 +380,12 @@ int run_command(int argc,char** argv) {
             generated=take(edge0::generate_tokens_check(session,cli::tokens(read(token_file),"input"),configuration,overrides,checking,receive));
         }
         cli::finish_thinking(thinking_open);
+        if(verbose && first && begin) {
+            const cli::Usage end;
+            std::cerr<<'\n';
+            cli::profile("prefill",generated.prefill_timing,*begin,*first);
+            cli::profile("decode",generated.decode_timing,*first,end);
+        }
         const auto& result = generated.result;
         const auto& logits = generated.logits;
         const auto vocabulary = generated.vocabulary;

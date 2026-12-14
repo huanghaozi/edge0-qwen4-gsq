@@ -23,6 +23,7 @@ struct BudgetSnapshot {
 class Budget {
     struct State;
 public:
+    class WorkspaceCache;
     class Reservation {
     public:
         ~Reservation();
@@ -33,6 +34,7 @@ public:
         Purpose purpose() const { return purpose_; }
     private:
         friend class Budget;
+        friend class WorkspaceCache;
         Reservation(std::shared_ptr<State> state, std::size_t bytes, Purpose purpose, std::string device);
         std::shared_ptr<State> state_;
         std::size_t bytes_;
@@ -40,6 +42,27 @@ public:
         std::string device_;
     };
     using Ticket = std::shared_ptr<Reservation>;
+    // A lease owns only the backing allocation and its full charge, never a
+    // graph, tensor or gallocr. The buffer deleter must not re-enter Budget.
+    struct Workspace {
+        Ticket charge;
+        std::unique_ptr<void, void(*)(void*)> buffer{nullptr, nullptr};
+    };
+    class WorkspaceCache {
+    public:
+        explicit WorkspaceCache(const Budget&);
+        ~WorkspaceCache();
+        WorkspaceCache(const WorkspaceCache&) = delete;
+        WorkspaceCache& operator=(const WorkspaceCache&) = delete;
+        Workspace take(const Budget&, std::size_t bytes);
+        void put(Workspace workspace);
+    private:
+        friend struct State;
+        std::shared_ptr<State> state_;
+        // Exact page-rounded sizes avoid pinning oversized active allocations.
+        std::array<Workspace, 4> idle_;
+        std::size_t next_ = 0;
+    };
     struct Charge {
         std::size_t bytes;
         Purpose purpose;

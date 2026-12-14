@@ -19,6 +19,7 @@ using Consumption = platform::Consumption;
 using ConsumptionQuery = platform::ConsumptionQuery;
 struct Backend;
 class NumaLane;
+struct NumaWorkspace;
 class NumaSplit;
 Consumption buffer_consumption(ggml_backend_buffer_type_t, const std::shared_ptr<Backend>&, const ConsumptionQuery& = {});
 struct Layout {
@@ -217,6 +218,7 @@ private:
     std::shared_ptr<Graph> graph_;
     ggml_gallocr_t allocator_ = nullptr;
     Budget::Ticket workspace_;
+    std::shared_ptr<NumaWorkspace> numa_workspace_;
     std::set<std::string> inputs_set_;
     std::set<ggml_tensor*> ranges_set_;
     bool running_ = false, completed_ = false, success_ = false;

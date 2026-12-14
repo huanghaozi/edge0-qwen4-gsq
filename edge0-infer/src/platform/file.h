@@ -43,11 +43,13 @@ public:
     ReadFile(const ReadFile&) = delete;
     ReadFile& operator=(const ReadFile&) = delete;
     Result<FileIdentity> identity() const;
+    const FileIdentity& opening_identity() const { return opening_identity_; }
     // Best-effort cache hint only. Success does not imply completion or residency.
     bool hint(std::uint64_t offset, std::size_t bytes) const;
     std::optional<Error> read_exact(std::uint64_t offset, void* destination, std::size_t size, const FileIdentity* known_identity = nullptr) const;
     std::optional<Error> read_vector(std::uint64_t offset, const std::vector<ReadTarget>& targets, const FileIdentity& known_identity) const;
 private:
+    FileIdentity opening_identity_{};
 #ifdef _WIN32
     // Stored as void* to keep <windows.h> out of this public-ish header; the
     // implementation casts back to HANDLE.

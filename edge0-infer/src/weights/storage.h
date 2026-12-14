@@ -74,7 +74,6 @@ private:
     std::vector<bool> touched_;
     std::vector<Storage::Region> previous_;
     std::vector<std::shared_ptr<platform::ReadFile>> files_;
-    std::vector<platform::FileIdentity> identities_;
     std::vector<std::size_t> item_files_;
     std::vector<std::future<exec::Status>> futures_;
     bool started_ = false, finished_ = false;
@@ -98,6 +97,13 @@ private:
 class Weights {
 public:
     explicit Weights(exec::Budget budget, std::size_t threads = 4, bool strict_numa = false);
+    static std::size_t model_loader_threads(bool strict_numa);
+    Result<std::shared_ptr<platform::ReadFile>> indexed_rows(const std::string& path);
+private:
+    std::mutex row_mutex_;
+    std::string row_path_;
+    std::shared_ptr<platform::ReadFile> row_file_;
+public:
     ~Weights();
     Weights(const Weights&) = delete;
     Weights& operator=(const Weights&) = delete;

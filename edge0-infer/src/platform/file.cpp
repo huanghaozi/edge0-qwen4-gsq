@@ -108,6 +108,7 @@ Result<std::shared_ptr<ReadFile>> ReadFile::open(const std::string& path, ReadMo
     auto file = std::shared_ptr<ReadFile>(new ReadFile(handle));
     auto id = file->identity();
     if (!id) return id.error();
+    file->opening_identity_ = id.value();
     return file;
 }
 ReadFile::~ReadFile() { CloseHandle(static_cast<HANDLE>(handle_)); }
@@ -234,6 +235,7 @@ Result<std::shared_ptr<ReadFile>> ReadFile::open(const std::string& path, ReadMo
 #endif
     auto id = file->identity();
     if (!id) return id.error();
+    file->opening_identity_ = id.value();
     return file;
 }
 ReadFile::~ReadFile() { ::close(descriptor_); }

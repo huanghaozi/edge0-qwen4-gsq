@@ -42,6 +42,7 @@ struct GenerationCheckResult {
     std::vector<double> block_snapshot_seconds;
     ReplayInput replay;
     std::vector<DecodeTiming> decode_timing;
+    std::vector<DecodeTiming> prefill_timing;
     std::vector<std::size_t> decode_readback_bytes;
     std::vector<double> prefill_seconds;
     std::optional<double> marker_seconds;

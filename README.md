@@ -52,6 +52,18 @@ bash tools/gsq.sh benchmark "$model" --length-627 --batch audit
 
 ## 4. 逐矩阵测量
 
+### 低 CPU 利用率与专家等待
+
+v0.3.3 起，`run --verbose` 额外输出 `GSQ_PROFILE`。`inputs_ple_s` 含输入准备和 PLE 查询，`expert_load_s` 含专家准备和等待（预填还含临时专家池构建），`graph_execute_s` 含计算和同步，`other_forward_s` 含建图、绑定和其他前向工作。Linux 以首次输出回调为近似分界，`avg_cpu_cores` 为进程 CPU 时间除以墙钟时间，`storage_read_bytes` 取自 `/proc/self/io`，不是专家逻辑加载量。最终吞吐以 `request_summary` 为准。
+
+```bash
+python3 -B tools/validation/slot_latency.py /storage/models/gsq --tokens 32 --runs 2
+# Compare two and four readers per active node; reverse order on the second pass.
+python3 -B tools/validation/slot_latency.py /storage/models/gsq --readers 2 4 --tokens 32 --runs 2
+```
+
+脚本不清缓存，每次启动新进程，默认启用 `EDGE0_QWEN4_SLOT_TRANSFERS=1` 复用单位置中间缓冲。原生 `run` 可用此变量选择启用。严格 NUMA 模式的 `EDGE0_NUMA_READERS_PER_NODE` 默认 4，范围 1 到 8。若专家等待占主导，可比较 `--slots 32 64`；若主要是计算，可比较 `--tp off head dense`。测试输出保存在独立目录，不要公开私有输入和回答。
+
 从 v0.3.1 起，N2 包默认 `GSQ_SVE=iq3 GSQ_PAIR=3`。128 位 SVE2 仅用于单位置 IQ3_S，其他向量长度回退。单位置 IQ2 和 Q5_K 保持原版；双位置专家用 I8MM，词表用共享解包 SDOT。N2 三轮热缓存微测中 IQ3_S 的 512/2048 行宽中位吞吐比分别为 1.229/1.254；不是整个模型的加速比。`dot-check` 仍比较所有候选，不代表全部启用。源码对照可用 `GSQ_SVE=0 GSQ_PAIR=3` 复现原派发，`GSQ_SVE=1` 强制全部 IQ 候选仅供实验。
 
 ```bash

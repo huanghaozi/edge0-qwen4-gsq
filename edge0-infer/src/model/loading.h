@@ -21,7 +21,7 @@ struct MixedWeights {
 };
 class LoadedModel {
 public:
-    explicit LoadedModel(exec::Budget budget, bool strict_numa = false) : weights(std::move(budget), 4, strict_numa) {}
+    explicit LoadedModel(exec::Budget budget, bool strict_numa = false) : weights(std::move(budget), weights::Weights::model_loader_threads(strict_numa), strict_numa) {}
     ~LoadedModel();
     exec::Status require_active() const;
     CompatibleAssets assets;

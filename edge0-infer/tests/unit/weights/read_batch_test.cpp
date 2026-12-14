@@ -61,11 +61,13 @@ std::pair<std::size_t,std::size_t> group(const std::shared_ptr<exec::Backend>& b
 int main(int argc,char** argv) {
     auto backend=test::backend(argc,argv);
     const auto one=group(backend,1,16,0,1);
+    CHECK(one.first==1 && one.second==1);
     CHECK(one==group(backend,8,16,0,1));CHECK(one==group(backend,64,16,0,1));
     group(backend,65,16,0,2);
     group(backend,5,1024*1024,0,2);
     group(backend,1,5*1024*1024,0,2);
     group(backend,4,16,16,4);
+    group(backend,65,16,16,65);
     group(backend,3,16,0,3,true);
     if(weights::supports_direct_read()) group(backend,3,16,0,3,false,true);
     group(backend,3,16,0,1,false,false,true);

@@ -73,10 +73,36 @@ int main() {
             CHECK(!s.plan->submit() && take(s.plan->collect_completion()).success);
             CHECK(!s.plan->read_output(s.output, output, 0, sizeof(output)));
             CHECK(output[0] == 2 && output[3] == 8);
+            auto* base = ggml_backend_buffer_get_base(s.output->buffer);
+            auto charged = budget.current(Purpose::workspace);
+            CHECK(s.plan->release_plan());
             CHECK(!s.plan->end_observation());
+            CHECK(!s.plan->release_plan() && budget.current() == charged);
+            for (int i = 0; i < 100; ++i) {
+                auto fresh = simple(budget, b);
+                CHECK(ggml_backend_buffer_get_base(fresh.output->buffer) == base);
+                CHECK(budget.current(Purpose::workspace) == charged);
+            }
+            auto reused = simple(budget, b);
+            CHECK(ggml_backend_buffer_get_base(reused.output->buffer) == base);
+            CHECK(budget.current(Purpose::workspace) == charged);
+            auto concurrent = simple(budget, b);
+            CHECK(ggml_backend_buffer_get_base(concurrent.output->buffer) != base);
+            CHECK(!reused.plan->set_inputs("x", data, sizeof(data)) && reused.plan->submit());
+            data[0] = 9;
+            CHECK(!reused.plan->set_inputs("x", data, sizeof(data)));
+            CHECK(!reused.plan->set_inputs("y", data, sizeof(data)));
+            CHECK(!reused.plan->submit() && take(reused.plan->collect_completion()).success);
+            CHECK(!reused.plan->read_output(reused.output, output, 0, sizeof(output)) && output[0] == 18);
         }
-        CHECK(!NumaAllocation::current() && budget.current() == 0);
+        CHECK(!NumaAllocation::current());
+        if (split) {
+            CHECK(budget.current() == budget.current(Purpose::workspace) && budget.current() > 0);
+            CHECK(budget.reserve(budget.limit(), Purpose::metadata, "host"));
+            CHECK(budget.current() == 0);
+        }
     }
+    CHECK(budget.current() == 0);
     {
         auto state = take(allocate_state_storage(budget, b, {GGML_TYPE_F32, {32}}, edge0::exec::Purpose::session_state));
         CHECK(budget.current(edge0::exec::Purpose::session_state) == ggml_backend_buffer_get_size(state->allocation->buffer));

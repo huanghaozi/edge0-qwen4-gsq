@@ -47,25 +47,39 @@ struct Qwen4Inputs {
         last={eos,eos};
         if(e) ggml_backend_tensor_get(st->recurrent->tensor(),last.data(),0,sizeof(last));
         const auto& t=model->assets.indexes.at("ple").tensors.at("per_layer_token_embd.weight");
-        std::ifstream file(std::filesystem::u8path(t.path),std::ios::binary);
-        if(!file) throw Error{ErrorCategory::incompatible,"Cannot open PLE table"};
+        auto file=take(model->weights.indexed_rows(t.path));
+        const auto identity=take(file->identity());
         const auto type=t.type=="q8_0"?GGML_TYPE_Q8_0:GGML_TYPE_F16;
         const auto unpack=ggml_get_type_traits(type)->to_float;
         alignas(64) std::array<unsigned char,256> packed;
         if(!unpack || t.nb[1]!=ggml_row_size(type,128) || t.nb[1]>packed.size())
             throw Error{ErrorCategory::incompatible,"Invalid PLE row layout"};
         embeddings.resize(size_t(n)*2048);
+        // Queue independent, scattered pages ahead of exact reads. No speculative
+        // embedding values are used; preserve the original head and token order.
+        std::array<uint64_t,128> pending{};
+        size_t used=0;
         for(int64_t i=0;i<n;i++) {
             const auto tok=r.tokens[i]; uint64_t hash=uint64_t(tok)*mult[0];
             for(size_t g=0;g<2;g++) {
                 const auto prev=g==0?last[0]:(last[0]==eos?eos:last[1]); hash^=uint64_t(prev)*mult[g+1];
                 for(size_t j=0;j<8;j++) { const auto h=g*8+j,row=hash%sizes[h]+offsets[h];
-                    file.seekg(std::streamoff(t.offset+row*t.nb[1]));
-                    if(!file.read(reinterpret_cast<char*>(packed.data()),t.nb[1])) throw Error{ErrorCategory::incompatible,"Short PLE row read"};
-                    unpack(packed.data(),embeddings.data()+i*2048+h*128,128);
+                    if(row>=uint64_t(t.ne[1])) throw Error{ErrorCategory::incompatible,"Invalid PLE index"};
+                    pending[used++]=t.offset+row*t.nb[1];
                 }
             }
             last={tok,last[0]};
+            if(used==pending.size() || i+1==n) {
+#ifdef __linux__
+                for(size_t j=0;j<used;++j) file->hint(pending[j],t.nb[1]);
+#endif
+                const size_t start=size_t(i+1)*16-used;
+                for(size_t j=0;j<used;++j) {
+                    check(file->read_exact(pending[j],packed.data(),t.nb[1],&identity));
+                    unpack(packed.data(),embeddings.data()+(start+j)*128,128);
+                }
+                used=0;
+            }
         }
         decode=n==1 && r.phase==exec::Phase::decode;
         cancel=n>1 && r.phase==exec::Phase::prefill && bool(r.cancel_block);
@@ -120,6 +134,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
     };
     try {
         const Qwen4Inputs in(model,r,kv,states);
+        timing.add(timing.values.input_seconds,timing.started);
         const auto& backend=in.backend;
         const auto n=in.n;
         const auto eps=float(model->assets.definition.numeric_parameters.at("qwen4exp.attention.layer_norm_rms_epsilon"));
@@ -142,8 +157,8 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
             if(in.decode) pred.emplace(*state,in.e,float(std::stoul(model->options.at("recent_bias")))*0.01f,activity);
         }
         using Transfer=std::shared_ptr<exec::StateStorage>;
-        const auto builder=[&]() {
-            auto graph=take(exec::create_graph(budget,backend,r.phase,1024));
+        const auto builder=[&](size_t nodes=1024) {
+            auto graph=take(exec::create_graph(budget,backend,r.phase,nodes));
             check(graph->set_token_count(n));
             return Builder{model,graph,graph->context(),r,kv,states,{}, {},n,eps,nullptr,nullptr,nullptr,{}, {}};
         };
@@ -170,15 +185,26 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
                 result->captured.push_back(std::move(o));
             }
         };
-        Transfer residual,attended,input,inject,scores;
+        // A Plan owns its workspace. Cache only the fully overwritten one-token
+        // transfers, never a graph, a projection use, or a mapped expert ID.
+        const char* reuse=std::getenv("EDGE0_QWEN4_SLOT_TRANSFERS");
+        auto cache=take(slot_transfers(states,in.decode && r.plan_mode==PlanMode::automatic &&
+            reuse && reuse[0]=='1' && !reuse[1],backend,model->numa));
+        SlotTransfers::Lane transient;
+        Transfer residual;
+        std::vector<int32_t> actual(size_t(n)*8);
         std::vector<std::vector<int32_t>> traced;
         for(int l=0;l<40;++l) {
             layer=l;
             segment="attention+router";
-            const bool crossing=l==split;
+            const bool crossing=!cache && l==split;
+            auto& lane=cache?cache->lanes[split>=0 && l>=split]:transient;
+            auto& attended=lane.attended;
+            auto& input=lane.input;
+            auto& inject=lane.inject;
+            auto& scores=lane.scores;
             exec::NumaAllocation placement(model->numa,l);
             const auto pre="blk."+std::to_string(l)+".";
-            std::vector<int32_t> actual(size_t(n)*8);
             {
                 auto b=builder(); auto* c=b.c;
                 const bool attn=(l+1)%4==0;
@@ -229,9 +255,9 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
                 if(in.decode && !r.route_trace.empty()) traced.push_back(actual);
                 check(plan->end_observation()); check(plan->release_plan());
             }
-            // The incoming residual is no longer in use. Allocate the next FFN's
-            // residual on the new lane, without copying or retaining the old buffer.
-            if(crossing) residual.reset();
+            // Keep the incoming owner through attention even at the lane boundary.
+            // The next FFN always writes to its own lane's residual.
+            if(crossing) { residual.reset(); lane.residual.reset(); }
             segment="expert-load";
             const auto& pool=model->pools.at(l);
             weights::Prepared prepared;
@@ -256,13 +282,16 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
                 activity.prefetch.foreground+=prepared.activity;
                 activity.decode+=prepared.activity; bank=pool->storage();
             } else {
+                const auto start=timing.stamp();
                 bank=qwen4_prefill_bank(*model,backend,l,actual,prepared);
+                timing.add(timing.values.wait_seconds,start);
                 activity.prefill+=prepared.activity;
             }
             for(auto& id:actual) id=int32_t(prepared.mapping.at(id));
             segment="ffn";
             {
-                auto b=builder();
+                // Fixed top-8 FFN and HC combine, with room for LoRA and observations.
+                auto b=builder(128);
                 const char* names[]={"ffn_gate_exps.weight","ffn_up_exps.weight","ffn_down_exps.weight"};
                 for(size_t p=0;p<3;++p) {
                     auto view=take(model->weights.acquire_views(bank,backend,p,prepared.bindings[p]));
@@ -272,7 +301,8 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4_slots(const std::shared_ptr
                 auto* mapped=take(b.graph->input("slots",{GGML_TYPE_I32,{8,n}}));
                 auto* ffn=b.ffn(take(b.graph->bind_states(input)),l,mapped,take(b.graph->bind_states(scores)));
                 auto* x=b.hc_combine(take(b.graph->bind_states(attended)),ffn,take(b.graph->bind_states(inject)));
-                retain(b,b.observe(x,"l_out",l),residual);
+                retain(b,b.observe(x,"l_out",l),lane.residual);
+                residual=lane.residual;
                 auto plan=take(exec::build_plan(b.graph));
                 check(plan->set_inputs("slots",actual.data(),actual.size()*sizeof(int32_t)));
                 run(b,*plan,{residual});

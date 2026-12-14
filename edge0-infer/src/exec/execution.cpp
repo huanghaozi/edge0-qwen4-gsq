@@ -310,16 +310,22 @@ Result<std::shared_ptr<Plan>> build_plan(const std::shared_ptr<Graph>& graph,
             if (auto error = check_read(other.second.write)) return *error;
     }
     auto plan = std::shared_ptr<Plan>(new Plan(graph));
-    auto workspace_type = graph->numa_ ? graph->numa_->buffer_type() : ggml_backend_get_default_buffer_type(graph->backend_->handle());
-    plan->allocator_ = ggml_gallocr_new(workspace_type);
-    std::size_t bytes = 0;
-    ggml_gallocr_reserve_n_size(plan->allocator_, graph->graph_, nullptr, nullptr, &bytes);
-    auto reserved = graph->budget_.reserve(bytes, Purpose::workspace, buffer_device(ggml_backend_get_default_buffer_type(graph->backend_->handle())));
-    if (!reserved) return reserved.error();
-    plan->workspace_ = reserved.value();
-    if (!ggml_gallocr_reserve(plan->allocator_, graph->graph_) ||
-        !ggml_gallocr_alloc_graph(plan->allocator_, graph->graph_)) return graph->numa_ ? graph->numa_->allocation_error() : failed("Graph workspace allocation failed");
-    if (auto error = plan->workspace_->resize(ggml_gallocr_get_buffer_size(plan->allocator_, 0))) return *error;
+    auto type = ggml_backend_get_default_buffer_type(graph->backend_->handle());
+    if (graph->numa_) {
+        auto lease = graph->numa_->allocate_graph(graph->budget_, buffer_device(type), graph->graph_, plan->allocator_);
+        if (!lease) return lease.error();
+        plan->numa_workspace_ = lease.value();
+    } else {
+        plan->allocator_ = ggml_gallocr_new(type);
+        std::size_t bytes = 0;
+        ggml_gallocr_reserve_n_size(plan->allocator_, graph->graph_, nullptr, nullptr, &bytes);
+        auto reserved = graph->budget_.reserve(bytes, Purpose::workspace, buffer_device(type));
+        if (!reserved) return reserved.error();
+        plan->workspace_ = reserved.value();
+        if (!ggml_gallocr_reserve(plan->allocator_, graph->graph_) ||
+            !ggml_gallocr_alloc_graph(plan->allocator_, graph->graph_)) return failed("Graph workspace allocation failed");
+        if (auto error = plan->workspace_->resize(ggml_gallocr_get_buffer_size(plan->allocator_, 0))) return *error;
+    }
     graph->built_ = true;
     committed = true;
     return plan;
@@ -453,6 +459,7 @@ Status Plan::release_plan() {
     if (allocator_) { ggml_gallocr_free(allocator_); allocator_ = nullptr; }
     workspace_.reset();
     if (graph_) graph_->release_resources();
+    numa_workspace_.reset();
     graph_.reset(); return {};
 }
 }

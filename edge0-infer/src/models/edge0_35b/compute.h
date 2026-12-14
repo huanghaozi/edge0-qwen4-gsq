@@ -1,5 +1,6 @@
 #pragma once
 #include "models/api/compute.h"
+namespace edge0::exec { class NumaSplit; }
 namespace edge0::models::edge0_35b {
 inline const std::vector<std::uint32_t>& attention_layers(const model::ModelDefinition& definition) {
     return definition.layer_groups.at("attention");
@@ -13,6 +14,15 @@ namespace edge0::models::edge0_35b {
 struct DeltaState {
     std::shared_ptr<exec::StateStorage> convolution, recurrent;
 };
+struct SlotTransfers {
+    struct Lane {
+        std::shared_ptr<exec::StateStorage> residual, attended, input, inject, scores;
+    } lanes[2];
+    std::shared_ptr<exec::Backend> backend;
+    std::shared_ptr<exec::NumaSplit> numa;
+};
+Result<std::shared_ptr<SlotTransfers>> slot_transfers(session::StateStore&, bool reuse,
+    const std::shared_ptr<exec::Backend>&, const std::shared_ptr<exec::NumaSplit>&);
 exec::Status initialize_session(const std::shared_ptr<model::LoadedModel>& model,
     session::KVCache& kv, session::StateStore& states, exec::Budget& budget,
     const exec::Stages& stages);

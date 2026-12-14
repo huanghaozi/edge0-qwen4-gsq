@@ -3,8 +3,43 @@
 #include <random>
 #include <thread>
 using edge0::exec::Purpose;
+using edge0::exec::Budget;
 #include <vector>
+static Budget::Workspace workspace(Budget& budget, std::size_t bytes) {
+    Budget::Workspace item;
+    item.charge = budget.reserve(bytes, Purpose::workspace, "CPU").value();
+    item.buffer = {new int(7), [](void* p) { delete static_cast<int*>(p); }};
+    return item;
+}
+static void workspace_cache() {
+    Budget budget(100), other(100);
+    {
+        Budget::WorkspaceCache a(budget), b(budget);
+        a.put(workspace(budget, 60));
+        CHECK(budget.current(Purpose::workspace) == 60 && budget.snapshot().by_device.at("CPU").current == 60);
+        CHECK(!a.take(other, 60).buffer && !b.take(budget, 60).buffer && !a.take(budget, 59).buffer);
+        auto active = a.take(budget, 60);
+        CHECK(active.buffer && !a.take(budget, 60).buffer);
+        CHECK(!budget.reserve(41, Purpose::metadata, "host"));
+        a.put(std::move(active));
+        auto state = budget.reserve(40, Purpose::session_state, "CPU").value();
+        CHECK(state->resize(101) && budget.current() == 100);
+        CHECK(!state->resize(90) && budget.current() == 90 && !a.take(budget, 60).buffer);
+        state.reset();
+        a.put(workspace(budget, 40));
+        b.put(workspace(budget, 40));
+        CHECK(!budget.reserve({{90, Purpose::workspace, "CPU"}, {11, Purpose::metadata, "host"}}));
+        CHECK(budget.current() == 80);
+        CHECK(budget.reserve({{90, Purpose::workspace, "CPU"}, {10, Purpose::metadata, "host"}}));
+        CHECK(budget.current() == 0 && budget.peak() == 100);
+        for (std::size_t i = 1; i <= 5; ++i) a.put(workspace(budget, i));
+        a.put(workspace(budget, 5));
+        CHECK(budget.current() == 14);
+    }
+    CHECK(budget.current() == 0);
+}
 int main() {
+    workspace_cache();
     edge0::exec::Budget budget(100);
     {
         auto a = budget.reserve(40, Purpose::session_state, "CPU"); CHECK(a);

@@ -102,6 +102,24 @@ exec::Status initialize_session(const std::shared_ptr<model::LoadedModel>& model
     }
     return {};
 }
+Result<std::shared_ptr<SlotTransfers>> slot_transfers(session::StateStore& states, bool reuse,
+    const std::shared_ptr<exec::Backend>& backend, const std::shared_ptr<exec::NumaSplit>& numa) {
+    constexpr auto key="aux.qwen4_slot_transfers";
+    if (!reuse) {
+        states.remove(key);
+        return std::shared_ptr<SlotTransfers>{};
+    }
+    auto found=states.get<SlotTransfers>(key);
+    if (!found) return found.error();
+    auto cache=found.value();
+    if (cache && cache->backend==backend && cache->numa==numa) return cache;
+    states.remove(key);
+    cache=std::make_shared<SlotTransfers>();
+    cache->backend=backend;
+    cache->numa=numa;
+    if (auto error=states.put(key,cache)) return *error;
+    return cache;
+}
 exec::Status reset_session(const std::shared_ptr<model::LoadedModel>& model,
     session::KVCache& kv, session::StateStore& states) {
     (void)kv;
@@ -109,6 +127,7 @@ exec::Status reset_session(const std::shared_ptr<model::LoadedModel>& model,
     auto finished=finish_pending_weights(model,states,FinishReason::normal);
     if(!finished) return finished.error();
     states.remove("aux.prerouter");
+    states.remove("aux.qwen4_slot_transfers");
     if (auto error = discard_saved_state(states)) return error;
     states.remove("aux.history");
     for (const auto layer : state_layers(model->assets.definition)) {

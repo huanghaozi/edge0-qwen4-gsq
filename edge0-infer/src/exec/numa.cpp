@@ -66,11 +66,28 @@ const std::shared_ptr<NumaLane>& NumaAllocation::current() { return active; }
 namespace {
 thread_local std::string alloc_failure;
 }
+struct NumaWorkspace {
+    std::shared_ptr<Budget::WorkspaceCache> cache;
+    Budget::Workspace storage;
+    ggml_backend_buffer_type type{};
+    bool issued = false;
+    ~NumaWorkspace() { if (cache) cache->put(std::move(storage)); }
+    static ggml_backend_buffer_t borrow(ggml_backend_buffer_type_t type, std::size_t size) {
+        auto& lease = *static_cast<NumaWorkspace*>(type->context);
+        auto buffer = static_cast<ggml_backend_buffer_t>(lease.storage.buffer.get());
+        // CPU has one unbounded chunk. Never alias a second allocation to it.
+        if (!buffer || lease.issued || size > buffer->size) return nullptr;
+        lease.issued = true;
+        return ggml_backend_cpu_buffer_from_ptr(ggml_backend_buffer_get_base(buffer), buffer->size);
+    }
+};
 struct NumaLane::Impl {
     platform::NumaNode node;
     int row_threads = 0;
     std::weak_ptr<Backend> owner;
     ggml_backend_buffer_type type{};
+    std::once_flag init_cache;
+    std::shared_ptr<Budget::WorkspaceCache> cache;
     std::thread worker;
     std::mutex mutex;
     std::condition_variable ready;
@@ -126,6 +143,38 @@ struct NumaLane::Impl {
     }
 };
 NumaLane::NumaLane() : impl_(new Impl) {}
+Result<std::shared_ptr<NumaWorkspace>> NumaLane::allocate_graph(Budget& budget, const std::string& device,
+                                                              ggml_cgraph* graph, ggml_gallocr_t& out) {
+    std::call_once(impl_->init_cache, [&] { impl_->cache = std::make_shared<Budget::WorkspaceCache>(budget); });
+    auto lease = std::make_shared<NumaWorkspace>();
+    lease->type = impl_->type;
+    lease->type.context = lease.get();
+    lease->type.iface.alloc_buffer = NumaWorkspace::borrow;
+    std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> allocator(
+        ggml_gallocr_new(&lease->type), ggml_gallocr_free);
+    std::size_t bytes = 0;
+    ggml_gallocr_reserve_n_size(allocator.get(), graph, nullptr, nullptr, &bytes);
+    if (bytes) {
+        static const long page = sysconf(_SC_PAGESIZE);
+        if (page <= 0 || bytes > std::numeric_limits<std::size_t>::max() - (page - 1))
+            return Error{ErrorCategory::backend_error, "Strict NUMA: invalid workspace size"};
+        bytes = (bytes + page - 1) / page * page;
+        lease->storage = impl_->cache->take(budget, bytes);
+        if (!lease->storage.buffer) {
+            auto charge = budget.reserve(bytes, Purpose::workspace, device);
+            if (!charge) return charge.error();
+            lease->storage.charge = charge.value();
+            auto buffer = ggml_backend_buft_alloc_buffer(buffer_type(), bytes);
+            if (!buffer) return allocation_error();
+            lease->storage.buffer = {buffer, [](void* p) { ggml_backend_buffer_free(static_cast<ggml_backend_buffer_t>(p)); }};
+        }
+    }
+    if (!ggml_gallocr_reserve(allocator.get(), graph) || !ggml_gallocr_alloc_graph(allocator.get(), graph))
+        return Error{ErrorCategory::backend_error, "Strict NUMA: graph workspace binding failed"};
+    lease->cache = impl_->cache;
+    out = allocator.release();
+    return lease;
+}
 #ifndef EDGE0_NO_LINKED_CPU
 void NumaSplit::start_rows() {
     auto rows = std::make_shared<RowWorkers>();
@@ -170,6 +219,9 @@ Result<ggml_status> NumaLane::compute(const Backend& logical, ggml_cgraph* graph
 #else
 struct NumaLane::Impl {};
 NumaLane::NumaLane() = default;
+Result<std::shared_ptr<NumaWorkspace>> NumaLane::allocate_graph(Budget&, const std::string&, ggml_cgraph*, ggml_gallocr_t&) {
+    return allocation_error();
+}
 Status NumaLane::bind_loader_thread() const { return unsupported("requires Linux"); }
 ggml_backend_buffer_type_t NumaLane::buffer_type() const { return nullptr; }
 Error NumaLane::allocation_error() const { return unsupported("requires Linux"); }

@@ -648,7 +648,10 @@ struct GenerationRun {
         }
         const auto& owner=computed.value();
         if(options.breakdown) {
-            if(phase==exec::Phase::prefill) output.prefill_seconds.push_back(seconds(block_started,model->clock_now()));
+            if(phase==exec::Phase::prefill) {
+                output.prefill_seconds.push_back(seconds(block_started,model->clock_now()));
+                if(auto timing=owner->decode_timing()) output.prefill_timing.push_back(*timing);
+            }
             else if(auto timing=owner->decode_timing()) output.decode_timing.push_back(*timing);
         }
         result.weight_activity+=owner->weight_activity();

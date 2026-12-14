@@ -27,7 +27,7 @@ struct Timing {
     bool enabled;
     DecodeTiming values;
     std::chrono::steady_clock::time_point started;
-    explicit Timing(const ForwardRequest& r) : request(r), enabled(r.breakdown && r.phase==exec::Phase::decode), started(stamp()) {}
+    explicit Timing(const ForwardRequest& r) : request(r), enabled(r.breakdown), started(stamp()) {}
     std::chrono::steady_clock::time_point stamp() const { return enabled?request.clock_now():std::chrono::steady_clock::time_point{}; }
     void add(double& field, std::chrono::steady_clock::time_point from) const { if(enabled) field+=std::chrono::duration<double>(stamp()-from).count(); }
     std::optional<DecodeTiming> finish() { if(!enabled) return {}; add(values.total_seconds,started); return values; }
@@ -462,6 +462,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
         const auto& d=model->assets.definition;
         const auto& [backend,n,e,outputs,pos,mask,length,groups,starts,pool_mask,tail,embeddings,last,decode,cancel]=
             Qwen4Inputs(model,r,kv,states);
+        timing.add(timing.values.input_seconds,timing.started);
         std::shared_ptr<weights::ExpertHistory> history;
         if(model->options.at("routing")=="history") {
             history=take(states.get<weights::ExpertHistory>("aux.history"));
