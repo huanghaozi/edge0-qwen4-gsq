@@ -6,7 +6,7 @@
 
 ## 操作入口
 
-已配置的本机可直接使用下列入口。新机器先从 [GitHub Release](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/tag/v0.3.15-gpu-eval) 取得带程序的压缩包，解压到可写目录。如需 08 或 09，可将同一发布页的附加脚本包解压到相同位置。请安装 uv、支持 Vulkan 的驱动及 MSVC 运行库，并在 [GPQA 官方页](https://huggingface.co/datasets/Idavidrein/gpqa) 获得授权。准备脚本通过本机 Hugging Face 登录读取受限数据。若没有登录，可使用 Hugging Face CLI 登录。请为权重、环境和缓存留出约 50 GB 以上磁盘空间。
+已配置的本机可直接使用下列入口。新机器先从 [GitHub Release](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/tag/v0.3.15-gpu-eval) 取得带程序的压缩包，解压到可写目录。如需重复片段检查、08 和 09，请将同一发布页的完整脚本扩展包 Edge0-Rapid-Eval-Scripts-r2.zip 解压到相同位置。请安装 uv、支持 Vulkan 的驱动及 MSVC 运行库，并在 [GPQA 官方页](https://huggingface.co/datasets/Idavidrein/gpqa) 获得授权。准备脚本通过本机 Hugging Face 登录读取受限数据。若没有登录，可使用 Hugging Face CLI 登录。请为权重、环境和缓存留出约 50 GB 以上磁盘空间。
 
 | 双击入口 | 作用 |
 |---|---|
@@ -44,6 +44,14 @@
 - [LightEval](https://github.com/huggingface/lighteval/tree/b97a6533bec22c4184b88526366fdf5d73d502c9) 的原始提示函数与单样本评分器用于 GPQA 和 AIME。GPQA 在固定顺序中按种子 42 插入正确选项。Windows 使用线程计时包装处理原版局部函数无法由 spawn 序列化的问题。生成接口与调度由本工具实现。
 - [LiveCodeBench](https://github.com/LiveCodeBench/LiveCodeBench/tree/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24) 使用 v6 新增题 test6.jsonl，使用 OpenAIChat 提示、官方代码提取和 check_correctness。公开和私有测试都须通过，每测试限时 6 秒。每份代码在无网络、未挂载宿主目录、限制资源的独立非 root 容器执行。Docker 没有就绪时保留待判。先用 04 建镜像，后续每完成一份会尝试补判一份，长耗时的待判项可再用 04 补齐。
 - 各题按采样均值计算 pass@1 或 avg@10，不挑十次里最好的一次。先覆盖全部 403 道题，再增加轮次。缺少样本时只报告配对进度和命中数。单项填满后按同题配对差计算百分点变化，按题重抽样 3,000 次给出 95% 区间。基础设施故障不计错，达到生成上限仍按实际回答判分。
+
+## 重复与超长作答
+
+128,000 个 token 是单份答案的硬上限，不能因为输出过长就直接判为复读。报告把达到上限的份数、空答案、片段重复和句子相似分开记录。思考部分只在内存中计算汇总数字，不保存原文，也不参与答案评分。旧记录只有最终回答可补算，缺失的思考统计不填零。试题和完整回复不随包发布。
+
+- 长片段覆盖先统一 Unicode 兼容字符和空白，再查找与前文完全相同且不与原段重叠的连续 128 字符。对后续出现的位置取并集，除以参评字符总数。公式、题干复述和代码也可能计入此值。
+- 句子检查排除三反引号代码块，按中英文标点或换行切句。只评估含 12 至 200 个词或符号的句子。同一组数字、运算符和关键否定词下，与最近 8 句比较。原句重现与高相似候选分列。候选要求词集合不变、长度差至多 2、序列相似度至少 94%。变量位置、因果关系或论证进展仍可能改变语义，自动候选不能直接当作人工复读率。
+- 恢复队列时从下一个未完成样本开始采用新统计。脚本不截短超长推理，不通过重抽改变成绩。
 
 ## 显卡版有哪些近似
 

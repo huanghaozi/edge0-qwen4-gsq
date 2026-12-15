@@ -45,7 +45,7 @@ def render(rows):
             rec=[v for (t,_,_,m),v in by_id.items() if t==k and m==mode]
             if not rec:continue
             length=[x['usage']['completion_tokens'] for x in rec]
-            stats.append(f"| {label} | {mode} | {len(rec)} | {sum(x['score']!=None for x in rec)} | {sum(x['finish']=='length' for x in rec)} | {statistics.median(length):g} | {sum(length)/sum(x['seconds'] for x in rec):.1f} |")
+            stats.append(f"| {label} | {mode} | {len(rec)} | {sum(x['score']!=None for x in rec)} | {sum(x['finish']=='length' for x in rec)} | {sum(x.get('empty',False) for x in rec)} | {statistics.median(length):g} | {sum(length)/sum(x['seconds'] for x in rec):.1f} |")
     lines+=['','## 完成项目的正确率与差值','','| 项目 | Rapid % | 本机 GSQ % | 配对差 | 95% 区间 | 与发布 IQ2_S 差 |','|---|---:|---:|---:|---:|---:|']+complete
     if not complete:lines=lines[:-2]+['三个项目均未完成，暂不估计整体能力损失。']
     if have_bf:
@@ -67,15 +67,21 @@ def render(rows):
                 delta=f'{100*(a-b)/count:+.2f}' if count==n*reps else '—'
                 interval=ci([statistics.mean(q) for q in differences.values()]) if count==n*reps else '—'
                 lines.append(f'| {label} | {mode} | {count} | {a} / {b} | {delta} | {interval} |')
-    lines+=['','## 生成情况','','| 项目 | 模式 | 生成 | 判分 | 达到上限 | 输出 token 中位数 | 含预填充 tok/s |','|---|---|---:|---:|---:|---:|---:|']+stats
+    lines+=['','## 生成情况','','| 项目 | 模式 | 生成 | 判分 | 达到上限 | 空回答 | 输出 token 中位数 | 含预填充 tok/s |','|---|---|---:|---:|---:|---:|---:|---:|']+stats
     total=4257 if have_bf else 2838
     lines+=['',f'共生成 {len(rows)} / {total} 份，已判分 {sum(r["score"]!=None for r in rows)} 份。未判分、服务异常和中断不算答错。','',
       '区间按题聚类，对同题配对分差有放回抽样 3,000 次，取 2.5% 和 97.5% 分位。不同推理后端有数值差异。仅本机同机配对差用于分析近似解码影响。','',
       '参考 [GSQ-RCO 模型卡](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) 和 [评测说明](https://github.com/IST-DASLab/GSQ-RCO-eval/tree/180f864f31fc3ca572944289404dc4054676c3f5)。']
+    from duplicates import summary
+    lines+=summary(rows)
     return '\n'.join(lines)+'\n'
 def collect():
     for path in (RUN/'private').glob('*.json'):
         r=json.loads(path.read_text('utf8'))
+        r['empty']=not bool(r['answer'].strip())
+        if 'answer_stats' not in r:
+            from duplicates import scan
+            r['answer_stats']=scan(r['answer'])
         mark=RUN/'marks'/path.name
         if r['task']=='lcb6' and mark.exists():
             import hashlib

@@ -4,6 +4,8 @@ from status import render,BENCH
 from server import DATA
 import hashlib,math
 def tests():
+    from duplicates import test
+    test()
     jobs=list(schedule({k:x[1] for k,x in BENCH.items()},{k:x[2] for k,x in BENCH.items()}))
     assert len(jobs)==len(set(jobs))==1419 and jobs[0][:3]==('gpqa',78,0)
     assert len(set(t[:2] for t in jobs[:403]))==403 and len({t[-1] for t in jobs})==1419

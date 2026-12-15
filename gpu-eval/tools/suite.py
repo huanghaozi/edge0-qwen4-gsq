@@ -59,7 +59,9 @@ def generate(s,u,messages,seed,ident):
     import zlib
     thought=''.join(scratch).encode()
     ratio=round(len(zlib.compress(thought))/len(thought),4) if thought else None
-    return dict(thought_compression=ratio,answer=''.join(texts),finish=reason,reasoning_chars=reasoning,seconds=round(time.monotonic()-started,3),usage=usage,timings=timings)
+    from duplicates import scan
+    answer=''.join(texts)
+    return dict(reason_stats=scan(''.join(scratch)),answer_stats=scan(answer),thought_compression=ratio,answer=answer,finish=reason,reasoning_chars=reasoning,seconds=round(time.monotonic()-started,3),usage=usage,timings=timings)
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--verify',action='store_true')
@@ -95,6 +97,14 @@ def main():
                     if any(saved.get(a)!=v for a,v in meta.items()):raise RuntimeError('续跑校验失败 '+ident)
                     continue
                 pending.append((mode,path,messages,doc,meta))
+    if a.with_upstream:
+        # 优先跑完每个数据集的第一对，接着补同题的 BF16 表，再按题轮换。
+        first={(k,i,j) for k,i,j,_ in jobs[:3]}
+        def priority(item):
+            mode,_,_,_,meta=item
+            if (meta['task'],meta['index'],meta['repeat']) not in first:return 2
+            return int(mode=='bfple')
+        pending.sort(key=priority)
     print('pending',len(pending),flush=True)
     with contextlib.ExitStack() as stack:
         active=None
