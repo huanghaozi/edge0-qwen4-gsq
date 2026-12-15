@@ -1,5 +1,7 @@
 """统计单条回答内的重复窗口和连续循环。输入只包含回答，不包括提示词。"""
 from collections import Counter
+import csv
+from difflib import SequenceMatcher
 import json
 import re
 import unicodedata
@@ -55,12 +57,68 @@ def metrics(text, ids=None):
     return result
 
 
+def sentences(text):
+    """Keep the original sentences and Markdown roles for human review."""
+    section = label = ''
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith('#'):
+            section = line.lstrip('# ').strip('*')
+            label = ''
+            continue
+        line = re.sub(r'^[-+•]\s+|^\d+[.、)]\s*', '', line)
+        line = line.replace('**', '').strip()
+        field = re.match(r'^([^。！？；：:]{2,10})[：:]\s*',line)
+        if field:
+            label, line = field.group(1),line[field.end():]
+        elif line and not raw.startswith(' '):
+            label = ''
+        for s in re.findall(r'[^。！？!?]+[。！？!?]*',line):
+            if len(normalize(s)) >= 6:
+                yield section, label, s.strip()
+
+
+def review(text, path):
+    """Flag candidate pairs. A repeated template may still convey new facts."""
+    parts = list(sentences(text))
+    seen = []
+    candidates = 0
+    def display(s):
+        return "'"+s if s.startswith(('=','+','-','@')) else s
+    with path.open('w',encoding='utf-8-sig',newline='') as out:
+        writer = csv.writer(out)
+        writer.writerow(['序号','章节','栏目','原句','优先对照序号','提示','人工结论','说明'])
+        for i,(section,label,body) in enumerate(parts,1):
+            v = normalize(body)
+            keys = re.findall(r'结合|判定|依据|表明|说明|显示|可能|不足|无法|未能|未提供|尚未|不能|缺少|需要|要求|导致|是否|存在|确认|建议|因此|若|则|同时|但是|应当|必须',v)
+            best, other, note = 0., '', ''
+            for j,(old,markers) in enumerate(seen,1):
+                same = SequenceMatcher(None,old,v,autojunk=False)
+                common = same.find_longest_match().size
+                score = same.ratio()
+                flags=[]
+                if old[:4]==v[:4]:
+                    flags.append('相同开头')
+                if common>=8 or score>=.50:
+                    flags.append(f'最长公共片段{common}字')
+                if len(keys)>=2 and len(markers)>=2:
+                    m=SequenceMatcher(None,markers,keys,autojunk=False).find_longest_match()
+                    if m.size>=2:
+                        flags.append('相似框架 '+'…'.join(keys[m.b:m.b+m.size]))
+                if flags and score+len(flags)/4 > best:
+                    best, other, note = score+len(flags)/4,j,'；'.join(flags)
+            seen.append((v,keys))
+            candidates+=int(bool(note))
+            writer.writerow([i,display(section),display(label),display(body),other,note,'',''])
+    return dict(body_sentences=len(parts),review_candidates=candidates)
+
+
 def analyze_run(stdout, lines, budget):
     from tablet import fields
     data, = [json.loads(s) for s in lines if s.startswith('{') and '"generated_count"' in s]
     ids, = [json.loads(s.split(' ',1)[1]) for s in lines if s.startswith('GSQ_GENERATED ')]
     if (not data['input_complete'] or not data['state_valid'] or data['reused_tokens'] or
-            not 0 < data['budget_peak'] <= budget or data['stop_reason'] not in ('length','end_of_generation') or
+            not 0 < data['budget_peak'] <= budget or data['stop_reason'] not in ('length','end_of_generation','capacity') or
             data['generated_count']!=len(ids) or any(type(t)!=int or not 0<=t<data['vocabulary'] for t in ids)):
         raise ValueError('请求未完成、复用了缓存或生成编号不匹配')
     pre = fields(lines,'GSQ_PROFILE phase=prefill ')

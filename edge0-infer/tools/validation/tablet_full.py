@@ -70,6 +70,7 @@ def main():
     p.add_argument('--prompt-file', type=Path, help='full-long 使用自己的 UTF-8 输入文件')
     p.add_argument('--no-panel', action='store_true', help='恢复逐列预填充和原始卷积拼接')
     p.add_argument('--op-profile', action='store_true', help='full-long 记录算子时间')
+    p.add_argument('--context', type=int, help='总上下文长度，full-long 默认 8192')
     p.add_argument('--no-plan', action='store_true')
     p.add_argument('--no-hint', action='store_true')
     p.add_argument('--perf', action='store_true')
@@ -84,6 +85,10 @@ def main():
     long_run = a.action=='full-long'
     if a.max_tokens is None:
         a.max_tokens = 768 if long_run else 48
+    if long_run and a.context is None:
+        a.context = 8192
+    if a.context is not None and (a.context < 4096 or a.action not in ('full-run','full-long')):
+        p.error('--context 适用于 full-run 和 full-long，最小为 4096')
     if long_run and (bool(a.prompt_file)==bool(a.bank) or a.prompt_file and a.cases):
         p.error('full-long 需指定 --prompt-file 或 --bank，只有题库可指定 --cases')
     if not long_run and (a.prompt_file or a.op_profile):
@@ -119,7 +124,7 @@ def main():
     panel = not a.no_panel and (packed is not None or long_run)
     print(f'批量预填充 {panel}。', flush=True)
     if long_run:
-        print(f'自然生成，最多 {a.max_tokens} 个 token，算子计时 {a.op_profile}。', flush=True)
+        print(f'总上下文 {a.context}，自然生成最多 {a.max_tokens} 个 token，算子计时 {a.op_profile}。', flush=True)
     if a.dry_run:
         return
     scratch = Path(os.environ.get('EDGE0_TMPDIR', '/var/tmp'))
@@ -136,7 +141,10 @@ def main():
     print('PLE', {1:'F16', 8:'Q8_0'}[next(iter(Reader(a.model/'ple.gguf').tensors.values())).type], flush=True)
 
     def command(action='run', reference=False):
-        return options(a.reference if reference else a.model, a.binary, len(cpus), a.budget, action)
+        cmd = options(a.reference if reference else a.model, a.binary, len(cpus), a.budget, action)
+        if a.context is not None:
+            cmd += ['--context',str(a.context)]
+        return cmd
 
     def env(plan=True, profile=False, reference=False):
         e = settings(scratch, shares, profile, plan and not a.no_plan, not a.no_hint)
@@ -182,7 +190,8 @@ def main():
                          '--verbose','--show-ids']
         stdout, lines = run('long',cmd)
         stats = repetition.analyze_run(stdout,lines,a.budget)
-        append_csv(out/'long.csv',dict(panel=int(panel),rapid=int(a.rapid),profile=int(a.op_profile),**stats))
+        stats.update(repetition.review(stdout.read_text(encoding='utf8'),out/'review.csv'))
+        append_csv(out/'long.csv',dict(context=a.context,panel=int(panel),rapid=int(a.rapid),profile=int(a.op_profile),**stats))
         if a.op_profile:
             profile_rows(out,'long',lines)
         (out/'answer.txt').write_bytes(stdout.read_bytes())
@@ -192,8 +201,11 @@ def main():
             return '样本过短' if stats[k] is None else f'{stats[k]:.3%}'
         note(f"重复 12 字窗口 {ratio('rep12')}，重复 4 词元窗口 {ratio('token_rep4')}，"
              f"连续循环占比 {ratio('loop_rate')}，最长循环 {stats['longest_loop']} 字。")
-        if stats['stop']=='length':
-            note('触及输出上限，需检查答案是否写完，无法观察上限之后的行为。')
+        note(f"正文 {stats['body_sentences']} 句，提示复核 {stats['review_candidates']} 句。"
+             '请查看 review.csv 和原文，核对套话、句式复用与无新增内容的重述。候选数不能直接当作复读率。')
+        if stats['stop'] in ('length','capacity'):
+            why = '总上下文' if stats['stop']=='capacity' else '输出'
+            note(f'触及{why}上限，需检查答案是否写完，无法观察上限之后的行为。')
     elif a.action == 'full':
         cmd = command('bench')+['--user-file', str(report_627(out)), '--show-ids',
                                 '--warmup', '10', '--ntok', '100', '--runs', '1']

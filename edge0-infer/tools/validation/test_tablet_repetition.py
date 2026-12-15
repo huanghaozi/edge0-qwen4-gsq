@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from repetition import analyze_run, loops, metrics, normalize, prompt, windows
+from repetition import analyze_run, loops, metrics, normalize, prompt, review, windows
 
 
 class RepetitionTests(unittest.TestCase):
@@ -44,6 +44,15 @@ class RepetitionTests(unittest.TestCase):
             self.assertRaises(ValueError,analyze_run,root/'A001',lines,4)
             lines[-1]='GSQ_GENERATED [1]'
             self.assertRaises(ValueError,analyze_run,root/'A001',lines,5)
+
+    def test_rephrasing(self):
+        text = ('## 甲\n**依据：**结合温度波动，判定设备偏差。\n'
+                '## 乙\n**依据：**结合进料检查，判定材料失效。\n'
+                '**依据：**检验数据缺失，需补测。')
+        with tempfile.TemporaryDirectory() as tmp:
+            out=Path(tmp)/'review.csv'
+            self.assertEqual(review(text,out),dict(body_sentences=3,review_candidates=1))
+            self.assertIn('结合…判定',out.read_text(encoding='utf-8-sig'))
 
 
 if __name__=='__main__':
