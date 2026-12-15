@@ -408,12 +408,17 @@ struct Builder {
         };
         auto* q=repeat(l2(part(hk,0))); auto* k=repeat(l2(part(hk,d*hk)));
         auto* v=part(hv,2*d*hk);
-        auto* oldstate=take(graph->bind_states(state->recurrent));
-        auto* combined=ggml_gated_delta_net(c,q,k,v,gate,beta,oldstate,1);
-        auto* output=ggml_view_3d(c,combined,d,hv,n,d*sizeof(float),d*hv*sizeof(float),0);
+        ggml_tensor* output;
+        if(packed && packed->inplace()){
+            output=take(graph->delta_step(state->recurrent,q,k,v,gate,beta));
+        } else {
+            auto* oldstate=take(graph->bind_states(state->recurrent));
+            auto* combined=ggml_gated_delta_net(c,q,k,v,gate,beta,oldstate,1);
+            output=ggml_view_3d(c,combined,d,hv,n,d*sizeof(float),d*hv*sizeof(float),0);
+            auto* next=ggml_view_3d(c,combined,d,d,hv,d*sizeof(float),d*d*sizeof(float),d*hv*n*sizeof(float));
+            take(graph->bind_state_write(state->recurrent,ggml_cpy(c,next,oldstate)));
+        }
         observe(output,"attn_output",layer);
-        auto* next=ggml_view_3d(c,combined,d,d,hv,d*sizeof(float),d*d*sizeof(float),d*hv*n*sizeof(float));
-        take(graph->bind_state_write(state->recurrent,ggml_cpy(c,next,oldstate)));
         updated.push_back("deltanet."+std::to_string(layer));
         auto* normalized=norm(output,prefix+"ssm_norm.weight");
         auto* gated=fuse!=fusion::Mode::off ? fusion::gate(c,normalized,z,fuse)
@@ -525,7 +530,7 @@ struct SegmentedPlan {
 void advise_selected(ggml_tensor* out,int ith,int nth,void*) {
     const auto* ids=static_cast<const int32_t*>(out->src[0]->data);
     auto* selected=static_cast<int32_t*>(out->data);
-    for(int i=ith;i<8;i+=nth) {
+    for(int i=ith;i<out->ne[0];i+=nth) {
         const int32_t id=ids[i];
         selected[i]=id;
         for(int j=1;j<=3;++j) {
@@ -599,6 +604,11 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
                 check(states.put("aux.w4",pack));
             }
         }
+        auto expert_count=[&](int layer) {
+            if(!pack || !pack->rapid())return 8;
+            if(layer<3 || layer==39)return 4;
+            return (layer<=34 && layer%2==0)?2:3;
+        };
         const std::string key=std::string("aux.qwen4_decode")+(advise?".io":"")+(r.route_trace.empty()?"":".trace")+(pack?".w4":"");
         result->persistent=joined;
         for(int first=0, end=0; first<40; first=end) {
@@ -658,13 +668,22 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
                 x=b.observe(b.hc_combine(x,(l+1)%4==0?b.attention(mix.first,l):b.delta(mix.first,l),mix.second),"attn_residual",l);
                 mix=b.hc_mix(x,pre+"hc_ffn");
                 auto route=b.route(mix.first,l);
+                auto* chosen=route.first;
+                const int active=expert_count(l);
+                // Keep the normalization over all eight scores. Renormalizing a
+                // small prefix to unit mass over-amplifies the FFN residual.
+                if(active<8) {
+                    route.first=ggml_view_2d(c,route.first,active,1,active*sizeof(int32_t),0);
+                    route.second=ggml_view_2d(c,route.second,active,1,active*sizeof(float),0);
+                    route.second=ggml_scale(c,route.second,1.08f);
+                }
                 // The CPU dispatch patch keys off an explicit phase marker.
                 // A mapped resident segment has no host-visible slot tensor.
                 if(l==first) ggml_set_name(route.second,decode?"gsq.decode":"gsq.prefill");
                 if(advise) {
                     ggml_tensor* args[]={route.first,b.weight(pre+"ffn_gate_exps.weight"),
                         b.weight(pre+"ffn_up_exps.weight"),b.weight(pre+"ffn_down_exps.weight")};
-                    route.first=ggml_custom_4d(c,GGML_TYPE_I32,8,1,1,1,args,4,advise_selected,8,nullptr);
+                    route.first=ggml_custom_4d(c,GGML_TYPE_I32,active,1,1,1,args,4,advise_selected,8,nullptr);
                     ggml_set_name(route.first,"gsq.route_io");
                 }
                 if(teacher.is_open()) {
@@ -673,7 +692,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
                     examples.emplace_back(mix.first,ids);
                 }
                 if(decode && (history || !r.route_trace.empty())) {
-                    auto* ids=ggml_cont(c,route.first); check(graph->output(ids)); routes.emplace_back(l,ids);
+                    auto* ids=ggml_cont(c,chosen); check(graph->output(ids)); routes.emplace_back(l,ids);
                 }
                 x=b.observe(b.hc_combine(x,b.ffn(mix.first,l,route.first,route.second),mix.second),"l_out",l);
             }
@@ -749,7 +768,9 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
             std::ofstream trace(std::filesystem::u8path(r.route_trace),std::ios::app);
             trace<<"{\"position\":"<<e<<",\"source_position\":-1,\"top_k\":8,\"layers\":[";
             for(size_t l=0;l<traced.size();l++) { if(l) trace<<','; trace<<"{\"layer\":"<<l;
-                for(const char* key:{"actual","executed"}) { trace<<",\""<<key<<"\":["; for(size_t j=0;j<8;j++){ if(j)trace<<',';trace<<traced[l][j]; } trace<<']'; }
+                for(const char* key:{"actual","executed"}) { trace<<",\""<<key<<"\":[";
+                    const int count=key[0]=='a'?8:expert_count(int(l));
+                    for(int j=0;j<count;j++){ if(j)trace<<',';trace<<traced[l][j]; } trace<<']'; }
                 trace<<",\"head\":[],\"prepared\":[]}";
             }
             trace<<"]}\n"; if(!trace) throw Error{ErrorCategory::backend_error,"Cannot write Qwen4 route trace"};

@@ -1,6 +1,32 @@
-# v0.3.12 平板单会话推理与实测
+# v0.3.13 平板单会话推理与实测
 
-## W4 稠密投影实验
+## 先选模式
+
+使用 [通用 ARM64 包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/download/v0.3.13/edge0-gsq-linux-aarch64.tar.gz)，进入解压目录。平板上已有模型时，请把 `MODEL` 设为实际模型目录，默认是 `/storage/models/gsq`。使用 Q8_0 PLE 时选转换后的目录。首次使用 W4 先执行一次 `bash tablet.sh pack-w4`。兼容 v0.3.12 的 W4 文件。
+
+| 需求 | 命令 | 解码行为 |
+|---|---|---|
+| 原始稠密矩阵 | `bash tablet.sh full-run` | 每层执行 8 个专家，全维投影。若要原始 PLE，请指向 F16 目录 |
+| 保留专家数和全维打分 | `bash tablet.sh full-run --w4` | 每层执行 8 个，路由 F32，稠密投影 W4 |
+| 优先速度，允许质量变化 | `bash tablet.sh full-run --rapid` | Q8 路由，执行 2～4 个，词表近似打分 |
+| 快速测速 / 三轮中位数 | `bash tablet.sh full --rapid --runs 1` / `bash tablet.sh full --rapid` | 每轮输入 627，预热 10 步，计时 100 步 |
+| 图和路由正确性 | `bash tablet.sh full-check --rapid` | 分段与复用图对比全部输出分数、选中和执行的专家 |
+| 线程等待与算子 | `bash tablet.sh full-profile --rapid --perf` | 系统 perf 不可用时继续内置采样 |
+| 关闭词表粗筛和路由量化 | `bash tablet.sh full --rapid --no-screen --f32-router --runs 1` | 仍执行 2～4 个专家，可以分别关掉两项 |
+| 恢复旧状态写回 | `bash tablet.sh full --w4 --no-delta --runs 1` | 与 W4 原位更新对比 |
+| 与 F16 比较首选词 | `bash tablet.sh full-quality --rapid --reference /storage/models/gsq` | 使用原版前缀，另存自由生成 |
+| 对照两道子题 | `bash tablet.sh full-bank --rapid --reference /storage/models/gsq --bank /storage/testbank.jsonl --cases A001 B001` | 按下文量表复核两组回答 |
+
+对照两行命令假定 `MODEL` 指向 Q8_0 目录且与原版共用同一主权重。参考组自动关闭 W4 和相关近似。结果目录含原文，请保存在本机。正式测速不带 profiler，先看 answer.txt 是否连贯。预填充另记，不能将解码吞吐当作整次请求速度。
+
+**精度代价**　开发构建在骁龙 8 至尊版、Q8_0 PLE 下单轮解码 20.92 tok/s，预填充 43.20 秒。单轮仅供参考，设备温控、上下文和文件缓存会影响结果。长输入与专业问答请优先对照完整专家模式。平板数字不能推算双 N2 吞吐。
+
+* 两种 W4 模式都按行原位更新单步递归状态，省去每步约 60 MiB 的中间状态复制。预填充沿用原图。PLE 仍按实际 token 查表。
+* rapid 在每层对 256 个路由分数选前 8 个，保留原来的八项归一化分母。按从 0 开始的层号，0、1、2、39 层执行 4 个，4～34 的偶数层执行 2 个，其他层执行 3 个。选用的路由权重乘 1.08，40 层合计执行 108 个路由专家，原版为 320 个。共享专家保留。路由权重按 32 个元素一组量化成 8 位，不使用预测头。
+* 词表粗筛给全部 248,320 项计算前 512 维，每 8 个词一组，每 256 组按最高分选前 1/16（含并列），对入选组重算全部 2,048 维。未入选组保留粗分，可能改变候选顺序。此模式适用于贪心解码，不能据此评估原模型概率。粗筛和路由缓存总计约 94 MB，记入内存账本。
+* 若更看重输出质量，可去掉 `--rapid` 改用 `--w4` 或不加这两个选项。开关仅作用于本次推理。所有模型文件均可保留。
+
+## W4 稠密投影与 v0.3.12 参考结果
 
 目标是平板单会话 20 tok/s，即每步 50 毫秒。开发构建在骁龙 8 至尊版上用 Q8_0 PLE 和 W4 稠密投影测得单轮 13.56 tok/s，预填充 44.21 秒，未达标。实际吞吐随缓存、温控和输入变化。双 N2 另测。
 
@@ -26,7 +52,7 @@ W4 只用于单步解码。预填充仍使用原格式。连续 32 个权重共�
 
 ## 开始
 
-骁龙平板的 Linux 环境使用 [通用 aarch64 离线包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/download/v0.3.11/edge0-gsq-linux-aarch64.tar.gz)。解压后从含有 `tablet.sh` 的目录运行。需要 glibc 2.35+、Bash、Python 3.10+ 标准库和支持 FP16、DOTPROD 的 ARMv8.2-A CPU。原生 Android 的 Bionic 环境无法直接运行该包。在已有的 Debian 环境中使用普通用户即可。
+骁龙平板的 Linux 环境使用上方 ARM64 离线包。解压后从含有 `tablet.sh` 的目录运行。需要 glibc 2.35+、Bash、Python 3.10+ 标准库和支持 FP16、DOTPROD 的 ARMv8.2-A CPU。原生 Android 的 Bionic 环境无法直接运行该包。在已有的 Debian 环境中使用普通用户即可。
 
 默认模型目录为 `/storage/models/gsq`，也可设置 `MODEL` 或直接加 `--model 已组装目录`。目录内需要 `assets.tsv`、`base.gguf` 和真实的 `ple.gguf`，装配与校验见 README。平板临时目录默认 `/var/tmp`，可用 `EDGE0_TMPDIR` 指定已有的可写绝对目录。
 

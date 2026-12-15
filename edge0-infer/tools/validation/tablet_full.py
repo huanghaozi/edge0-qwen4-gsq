@@ -1,4 +1,4 @@
-"""平板单会话，完整词表、真实路由、每层 8 个专家。可选 Q8_0 PLE。"""
+"""平板单会话。默认每层执行 8 个专家，--rapid 开启近似解码。"""
 import argparse
 from collections import Counter
 import json
@@ -14,6 +14,9 @@ from fusion_ab import audit, profile_rows, report_627, window
 from tablet_turbo import DEFAULT_USER, decode, quality_rows, replay, split_weights
 from tablet_subset import FOCUS, SYSTEM, subset
 from assets.format_gguf import Reader
+
+
+RAPID_COUNTS = [4 if i < 3 or i == 39 else 2 if i <= 34 and i % 2 == 0 else 3 for i in range(40)]
 
 
 def weights(cpus, spec):
@@ -56,6 +59,10 @@ def main():
     p.add_argument('--cpus', default='0-7')
     p.add_argument('--shares', default='auto')
     p.add_argument('--w4', action='store_true', help='只在单步解码使用 W4 稠密矩阵，需先运行 pack-w4')
+    p.add_argument('--rapid', action='store_true', help='启用 W4、每层执行 2~4 个专家、Q8 路由与近似词表投影')
+    p.add_argument('--no-screen', action='store_true', help='关闭 rapid 的词表粗筛，全维投影')
+    p.add_argument('--f32-router', action='store_true', help='关闭 rapid 的路由量化')
+    p.add_argument('--no-delta', action='store_true', help='关闭 W4 的原位递归状态更新，改用原始实现')
     p.add_argument('--w4-file', type=Path, help='自定义 W4 文件，隐含 --w4')
     p.add_argument('--w4-prime', type=int, default=23, help='8 核时第 6、7 核的 W4 份额，其他核各 10')
     p.add_argument('--cases', nargs='+', choices=list(FOCUS), help='full-bank 仅运行指定的题目')
@@ -81,12 +88,18 @@ def main():
             a.action == 'full-quality' and not 2 <= a.max_tokens <= 128 or
             a.no_plan and a.action in ('full-check', 'full-profile')):
         p.error('请检查参数范围与模式')
-    print(f'{a.action} 全词表 248320，每层实际选 8/256，CPU {cpus}，权重 {shares}，'
+    if (a.no_screen or a.f32_router) and not a.rapid:
+        p.error('--no-screen 和 --f32-router 需要 --rapid')
+    route = '每层选 8 执行 2~4' if a.rapid else '每层执行 8/256'
+    head = '先算 512 维再精排' if a.rapid and not a.no_screen else '全维投影'
+    router = 'Q8' if a.rapid and not a.f32_router else 'F32'
+    mode = f'词表 248320，{head}，{router} 路由，{route}'
+    print(f'{a.action} {mode}，CPU {cpus}，权重 {shares}，'
           f'复用图 {not a.no_plan}，预读 {not a.no_hint}。', flush=True)
     if a.action == 'full':
         print(f'627 输入、10 步预热、100 步计时，{a.runs} 轮。', flush=True)
     packed = None
-    if a.w4 or a.w4_file:
+    if a.w4 or a.w4_file or a.rapid:
         model = a.model.resolve()
         packed = (a.w4_file or model.with_name(model.name+'-dense.w4')).resolve()
         print(f'候选单步解码使用 W4，文件 {packed}，大核份额 {a.w4_prime}。预填充和专家保持原格式。',flush=True)
@@ -113,7 +126,10 @@ def main():
     def env(plan=True, profile=False, reference=False):
         e = settings(scratch, shares, profile, plan and not a.no_plan, not a.no_hint)
         if packed and not reference:
-            e.update(EDGE0_W4_DENSE=str(packed), EDGE0_W4_PRIME=str(a.w4_prime))
+            e.update(EDGE0_W4_DENSE=str(packed), EDGE0_W4_PRIME=str(a.w4_prime),
+                     EDGE0_W4_INPLACE=str(int(not a.no_delta)), EDGE0_W4_RAPID=str(int(a.rapid)),
+                     EDGE0_W4_SCREEN=str(int(a.rapid and not a.no_screen)),
+                     EDGE0_W4_ROUTER_Q8=str(int(a.rapid and not a.f32_router)))
         return e
 
     user = ['--user', a.user, '--max-tokens', str(a.max_tokens), '--verbose']
@@ -134,7 +150,7 @@ def main():
         return launch(out, name, cmd, env(plan, profile, reference), cpus, a.timeout, False, routes)
 
     if packed:
-        note(f'候选使用 W4 稠密投影，文件 {packed}，大核份额 {a.w4_prime}。对照禁用 W4。')
+        note(f'候选使用 W4，{mode}，原位更新 {not a.no_delta}，文件 {packed}，大核份额 {a.w4_prime}。对照禁用 W4。')
 
     if a.action == 'full':
         cmd = command('bench')+['--user-file', str(report_627(out)), '--show-ids',
@@ -176,7 +192,7 @@ def main():
                 else:
                     note('系统 perf 不可用，继续内置分析。')
             _, lines = run(name, cmd, plan, profile, routes)
-            audit_row = audit(folder, routes, a.budget)
+            audit_row = audit(folder, routes, a.budget, RAPID_COUNTS if a.rapid else None)
             status = json.loads((folder/'result.json').read_bytes())
             if status['decode_plan_reuses'] != (6 if plan else 0):
                 raise ValueError('执行图复用次数不符')

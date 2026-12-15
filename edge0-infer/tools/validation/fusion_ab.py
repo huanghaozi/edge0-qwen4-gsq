@@ -16,7 +16,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from qwen4_bench import report_627
 
 
-def audit(directory, routes, budget):
+def valid_route(layer, j, counts=None):
+    ids = layer['actual']
+    count = 8 if counts is None else counts[j]
+    return (layer['layer'] == j and len(ids) == 8 and len(set(ids)) == 8
+            and all(type(i) is int and 0 <= i < 256 for i in ids)
+            and layer['executed'] == ids[:count])
+
+
+def audit(directory, routes, budget, counts=None):
     tokens = json.loads((directory / 'tokens.json').read_bytes())
     status = json.loads((directory / 'result.json').read_bytes())
     logits = (directory / 'logits.f32').read_bytes()
@@ -29,7 +37,7 @@ def audit(directory, routes, budget):
         raise ValueError(f'invalid audit result in {directory}')
     if len(trace) != 7 or any(
             step['position'] != len(tokens['input']) + i or len(step['layers']) != 40
-            or any(layer['layer'] != j or len(layer['actual']) != 8 or layer['actual'] != layer['executed']
+            or any(not valid_route(layer, j, counts)
                    for j, layer in enumerate(step['layers'])) for i, step in enumerate(trace)):
         raise ValueError(f'incomplete route trace in {routes}')
     return tokens, hashlib.sha256(logits).hexdigest(), trace

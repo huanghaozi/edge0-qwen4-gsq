@@ -7,12 +7,26 @@ import tempfile
 import unittest
 import unittest.mock
 
-from tablet_full import ROOT, checked, options, settings, weights
+from tablet_full import ROOT, RAPID_COUNTS, checked, options, settings, weights
+from fusion_ab import valid_route
 from tablet_subset import FOCUS, subset
 from tablet_turbo import alignment
 
 
 class FullTests(unittest.TestCase):
+    def test_expert_prefix(self):
+        self.assertEqual(sum(RAPID_COUNTS), 108)
+        self.assertEqual(len(RAPID_COUNTS), 40)
+        for j, n in enumerate(RAPID_COUNTS):
+            row = dict(layer=j, actual=list(range(8)), executed=list(range(n)))
+            self.assertTrue(valid_route(row, j, RAPID_COUNTS))
+            self.assertFalse(valid_route(row, j))
+            self.assertFalse(valid_route(dict(row, executed=row['executed'][::-1]), j, RAPID_COUNTS))
+            self.assertFalse(valid_route(dict(row, actual=[0]*8), j, RAPID_COUNTS))
+            self.assertTrue(valid_route(dict(row, executed=row['actual']), j))
+        with unittest.mock.patch.dict(os.environ, EDGE0_W4_RAPID='1', EDGE0_W4_SCREEN='1'):
+            self.assertFalse(any(k.startswith('EDGE0_W4') for k in settings(ROOT, [1,1])))
+
     def test_full_routing(self):
         args = options(ROOT, ROOT/'bin/edge0-infer', 8, 16_000_000_000)
         self.assertIn('experts=resident', args)

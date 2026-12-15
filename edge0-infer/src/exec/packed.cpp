@@ -1,7 +1,9 @@
+#include "exec/execution.h"
 #include "exec/packed.h"
 #include "platform/mapping.h"
 #include "ggml-backend.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <filesystem>
@@ -49,6 +51,15 @@ void Packed::load(const std::string& path,const std::string& base_sha,Budget& bu
         if(*end || value<1 || value>100) bad();
         prime=static_cast<int>(value);
     }
+    auto enabled=[](const char* key){
+        const char* s=std::getenv(key);
+        return s && s[0]=='1' && !s[1];
+    };
+    rapid_=enabled("EDGE0_W4_RAPID");
+    inplace_=enabled("EDGE0_W4_INPLACE");
+    const int coarse=enabled("EDGE0_W4_SCREEN")?16:0;
+    route8=enabled("EDGE0_W4_ROUTER_Q8");
+    if(route8)budget_=std::make_unique<Budget>(budget);
     size_t offset=header;
     for(int i=0;i<count;++i){
         std::string name;
@@ -59,7 +70,17 @@ void Packed::load(const std::string& path,const std::string& base_sha,Budget& bu
         const size_t stride=size_t((m+7)/8)*(k/32)*144;
         offset+=stride*n;
         if(offset>bytes)bad();
-        spans.emplace(name,Matrix{ptr+at,k,m,n,prime,stride});
+        auto& a=spans.emplace(name,Matrix{ptr+at,k,m,n,prime,stride,0,{},{}}).first->second;
+        if(coarse && name=="output.weight" && m==248320 && k==2048){
+            const std::size_t block=144*coarse;
+            auto t=budget.reserve(block*(m/8),Purpose::resident_weights,"CPU");
+            if(!t)throw t.error();
+            a.ticket=t.value();
+            a.data.resize(block*(m/8));
+            a.coarse=coarse;
+            for(int j=0;j<m/8;j++)
+                std::memcpy(a.data.data()+block*j,a.base+size_t(j)*(k/32)*144,block);
+        }
     }
     if(offset!=bytes)bad();
     files.push_back(f);
@@ -68,6 +89,37 @@ void Packed::load(const std::string& path,const std::string& base_sha,Budget& bu
 
 ggml_tensor* Packed::apply(ggml_context* c,const std::string& name,ggml_tensor* x,ggml_tensor* ids,const ggml_tensor* weight){
     auto it=spans.find(name);
+#ifdef GSQ_PACKED_ARM
+    if(it==spans.end() && route8 && !ids && name.find(".ffn_gate_inp.weight")!=std::string::npos &&
+       weight->type==GGML_TYPE_F32 && ggml_is_contiguous(weight) && weight->ne[0]==2048 && weight->ne[1]==256 &&
+       weight->ne[2]==1 && weight->ne[3]==1 && weight->data){
+        // Pack eight router rows together. A 32-column group stores eight
+        // FP16 scales followed by eight sets of SDOT lanes (8 x 4 bytes).
+        constexpr size_t nbytes=32*64*272;
+        auto ticket=budget_->reserve(nbytes,Purpose::resident_weights,"CPU");
+        if(!ticket)throw ticket.error();
+        Matrix r{nullptr,2048,256,1,22,nbytes,-1,ticket.value(),{}};
+        r.data.resize(nbytes);
+        const auto* f=static_cast<const float*>(weight->data);
+        for(int row=0;row<256;row++)for(int b=0;b<64;b++){
+            const auto* src=f+row*2048+b*32;
+            auto* dest=r.data.data()+(row/8*64+b)*272;
+            float32x4_t v=vdupq_n_f32(0);
+            for(int j=0;j<32;j+=4)v=vmaxq_f32(v,vabsq_f32(vld1q_f32(src+j)));
+            const float peak=vmaxvq_f32(v);
+            const float16_t d=peak/127.f;
+            const float scale=peak?127.f/peak:0;
+            std::memcpy(dest+2*(row%8),&d,2);
+            for(int j=0;j<32;j+=4){
+                int16x4_t q=vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(src+j),scale)));
+                auto z=vreinterpret_u32_s8(vmovn_s16(vcombine_s16(q,q)));
+                auto part=vget_lane_u32(z,0);
+                std::memcpy(dest+16+j*8+(row%8)*4,&part,4);
+            }
+        }
+        it=spans.emplace(name,std::move(r)).first;
+    }
+#endif
     if(it==spans.end())return nullptr;
     auto& w=it->second;
     if(ids) return nullptr;
@@ -146,6 +198,51 @@ void Packed::run(ggml_tensor* dst,int ith,int nth,void *userdata){
     if(start>=stop) return;
     act.set(static_cast<const float*>(x->data),w.k);
     auto* out=static_cast<float*>(dst->data);
+    if(w.coarse<0){
+        for(int i=start;i<stop;i++){
+            float32x4_t a=vdupq_n_f32(0),b=a;
+            const auto* p=w.data.data()+i*64*272;
+            for(int j=0;j<64;j++,p+=272) {
+                const float16x8_t scales=vreinterpretq_f16_u8(vld1q_u8(p));
+                int32x4_t lo=vdupq_n_s32(0),hi=lo;
+                for(int l=0;l<2;l++){
+                    const auto u=vld1q_s8(act.q+32*j+16*l);
+                    const int8_t* code=reinterpret_cast<const int8_t*>(p+16+128*l);
+#define R8(t) lo=vdotq_laneq_s32(lo,vld1q_s8(code+32*t),u,t);hi=vdotq_laneq_s32(hi,vld1q_s8(code+32*t+16),u,t);
+                    R8(0) R8(1) R8(2) R8(3)
+#undef R8
+                }
+                const float d=act.scale[j]*16.f;
+                a=vfmaq_f32(a,vcvtq_f32_s32(lo),vmulq_n_f32(vcvt_f32_f16(vget_low_f16(scales)),d));
+                b=vfmaq_f32(b,vcvtq_f32_s32(hi),vmulq_n_f32(vcvt_f32_f16(vget_high_f16(scales)),d));
+            }
+            vst1q_f32(out+8*i,a);vst1q_f32(out+8*i+4,b);
+        }
+        return;
+    }
+    if(w.coarse>0){
+        constexpr int group=256;
+        // Give a whole group to one worker. Include the last partial group
+        // once. Fully recompute the best 1/16 of eight-row tiles (plus ties).
+        const int end=stop==total ? total : group*(stop/group);
+        for(int base=group*(start/group);base<end;base+=group){
+            const int count=std::min(group,total-base);
+            float peaks[group],tmp[group];
+            for(int j=0;j<count;j++){
+                const int i=base+j;
+                dot8(w.data.data()+size_t(i)*w.coarse*144,act,w.coarse,out+8*i);
+                peaks[j]=tmp[j]=vmaxvq_f32(vmaxq_f32(vld1q_f32(out+8*i),vld1q_f32(out+8*i+4)));
+            }
+            const int keep=(count+15)/16;
+            std::nth_element(tmp,tmp+count-keep,tmp+count);
+            const auto cutoff=tmp[count-keep];
+            for(int j=0;j<count;j++)if(peaks[j]>=cutoff){
+                const int i=base+j;
+                dot8(w.base+size_t(i)*64*144,act,64,out+8*i);
+            }
+        }
+        return;
+    }
     for(int tile=start;tile<stop;tile++){
         const auto *p=w.base+size_t(tile)*(w.k/32)*144;
         float tmp[8];
@@ -156,6 +253,84 @@ void Packed::run(ggml_tensor* dst,int ith,int nth,void *userdata){
 #else
     (void)dst;(void)ith;(void)nth;(void)userdata;
     GGML_ABORT("requires arm64");
+#endif
+}
+}
+
+namespace edge0::exec {
+#ifdef GSQ_PACKED_ARM
+namespace {
+inline float sum_delta(float32x4_t (&a)[4]){
+    return vaddvq_f32(vaddq_f32(vaddq_f32(a[0],a[2]),vaddq_f32(a[1],a[3])));
+}
+// The 128 rows in each head are independent. Complete a row, including
+// both dot products, while the old state is still in the L1 cache.
+void delta_row(ggml_tensor* dst,int ith,int nth,void*){
+    auto ptr=[dst](int j){return static_cast<float*>(dst->src[j]->data);};
+    constexpr int d=128;
+    const int heads=int(dst->ne[1]),keys=int(dst->src[0]->ne[1]);
+    const float scale=1.f/std::sqrt(float(d));
+    auto cut=[nth,heads](int i){
+        const int n=heads*d;
+        if(nth!=8)return n*i/nth;
+        const int share=i==0?0:i==8?104:22+10*(i-1);
+        return 16*((n/16)*share/104);
+    };
+    const auto* v=ptr(2);
+    auto* state=ptr(5);
+    auto* result=static_cast<float*>(dst->data);
+    const int end=cut(ith+1);
+    for(int i=cut(ith);i<end;){
+        const int h=i/d,limit=std::min((h+1)*d,end);
+        const auto* q=ptr(0)+d*(h%keys);
+        const auto* k=ptr(1)+d*(h%keys);
+        const float dec=std::exp(ptr(3)[h]),beta=ptr(4)[h];
+        for(;i<limit;++i){
+            auto* s=state+i*d;
+            float32x4_t x[4]={},y[4]={};
+            for(int j=0;j<d;j+=16)for(int c=0;c<4;c++){
+                const int r=j+4*c;
+                const auto t=vmulq_n_f32(vld1q_f32(s+r),dec);
+                vst1q_f32(s+r,t);
+                x[c]=vfmaq_f32(x[c],t,vld1q_f32(k+r));
+            }
+            const float delta=(v[i]-sum_delta(x))*beta;
+            for(int j=0;j<d;j+=16)for(int c=0;c<4;c++){
+                const int r=j+4*c;
+                const auto t=vfmaq_n_f32(vld1q_f32(s+r),vld1q_f32(k+r),delta);
+                vst1q_f32(s+r,t);
+                y[c]=vfmaq_f32(y[c],t,vld1q_f32(q+r));
+            }
+            result[i]=sum_delta(y)*scale;
+        }
+    }
+}
+}
+#endif
+Result<ggml_tensor*> Graph::delta_step(const std::shared_ptr<StateStorage>& state,ggml_tensor* q,
+        ggml_tensor* k,ggml_tensor* v,ggml_tensor* gate,ggml_tensor* beta){
+#ifdef GSQ_PACKED_ARM
+    auto bound=bind_states(state);
+    if(!bound) return bound.error();
+    auto* s=bound.value();
+    auto& binding=states_.at(s);
+    auto matrix=[](const ggml_tensor* t,int a,int b,int c=1){
+        return t && t->type==GGML_TYPE_F32 && t->ne[0]==a && t->ne[1]==b &&
+               t->ne[2]==c && t->ne[3]==1 && ggml_is_contiguous(t);
+    };
+    if(phase()!=Phase::decode || ggml_backend_get_default_buffer_type(backend_->handle())!=ggml_backend_cpu_buffer_type()
+        || !matrix(s,128,128,32) || !matrix(q,128,16) || !matrix(k,128,16) || !matrix(v,128,32)
+        || !matrix(gate,1,32) || !matrix(beta,1,32) || binding.write)
+        return Error{ErrorCategory::incompatible,"Invalid single-position delta step"};
+    ggml_tensor* args[]={q,k,v,gate,beta,s};
+    auto* write=ggml_custom_4d(context_,GGML_TYPE_F32,128,32,1,1,args,6,delta_row,GGML_N_TASKS_MAX,nullptr);
+    ggml_set_name(write,"gsq.delta");
+    binding.write=write;
+    ggml_build_forward_expand(graph_,write);
+    return write;
+#else
+    (void)state;(void)q;(void)k;(void)v;(void)gate;(void)beta;
+    return Error{ErrorCategory::unsupported,"Delta step requires ARM NEON"};
 #endif
 }
 }

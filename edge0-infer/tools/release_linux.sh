@@ -58,6 +58,8 @@ package() {
     "$pkg/tablet.sh" turbo-profile --perf --dry-run
     "$pkg/tablet.sh" turbo-quality --dry-run
     "$pkg/tablet.sh" full --w4 --runs 1 --dry-run
+    "$pkg/tablet.sh" full --rapid --runs 1 --dry-run
+    "$pkg/tablet.sh" full-check --rapid --no-screen --f32-router --dry-run
     "$pkg/tablet.sh" full-bank --w4 --cases A001 B001 --dry-run
     "$pkg/tablet.sh" full --dry-run
     "$pkg/tablet.sh" full-check --dry-run

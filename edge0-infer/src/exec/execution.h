@@ -152,6 +152,7 @@ public:
     ggml_context* context() const { return context_; }
     Result<ggml_tensor*> input(const std::string& name, const Layout& layout);
     Result<ggml_tensor*> bind_states(const std::shared_ptr<StateStorage>& storage);
+    Result<ggml_tensor*> delta_step(const std::shared_ptr<StateStorage>&,ggml_tensor*,ggml_tensor*,ggml_tensor*,ggml_tensor*,ggml_tensor*);
     Result<ggml_tensor*> bind_state_write(const std::shared_ptr<StateStorage>& storage, ggml_tensor* write);
     Status bind_weights(ggml_tensor* tensor, const std::shared_ptr<Backend>& backend, std::shared_ptr<Use> use);
     Status bounded_view(ggml_tensor* view, int axis, Strides strides, ggml_tensor* consumer);
