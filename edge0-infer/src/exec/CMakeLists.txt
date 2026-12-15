@@ -1,6 +1,9 @@
 # Modified for the independent Qwen4 GSQ CPU port; see repository NOTICE.
 add_library(moe_exec STATIC)
-target_sources(moe_exec PRIVATE runtime.cpp execution.cpp mixed.cpp numa.cpp)
+target_sources(moe_exec PRIVATE runtime.cpp execution.cpp mixed.cpp numa.cpp packed.cpp)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$" AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND GGML_CPU_ARM_ARCH MATCHES "dotprod")
+    set_source_files_properties(packed.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod+fp16")
+endif()
 target_include_directories(moe_exec PRIVATE "${PROJECT_SOURCE_DIR}/third_party/ggml/src")
 target_include_directories(moe_exec PUBLIC "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(moe_exec PUBLIC moe_platform PRIVATE ggml)

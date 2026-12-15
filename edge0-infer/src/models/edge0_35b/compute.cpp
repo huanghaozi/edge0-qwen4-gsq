@@ -129,6 +129,7 @@ exec::Status reset_session(const std::shared_ptr<model::LoadedModel>& model,
     states.remove("aux.prerouter");
     states.remove("aux.qwen4_slot_transfers");
     states.remove_prefix("aux.qwen4_decode");
+    states.remove("aux.w4");
     states.remove("aux.qwen4_prompt_experts");
     if (auto error = discard_saved_state(states)) return error;
     states.remove("aux.history");

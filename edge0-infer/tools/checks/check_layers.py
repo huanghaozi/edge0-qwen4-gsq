@@ -82,6 +82,8 @@ def check(root):
                     continue
                 if path == "src/platform/mapping.cpp" and inc == "sys/mman.h":
                     continue
+                if path == "src/exec/packed.cpp" and inc == "arm_neon.h":
+                    continue
                 if path.startswith("tools/cli/ios/") and inc in {"UIKit/UIKit.h", "Foundation/Foundation.h", "os/proc.h", "pthread.h", "unistd.h"}:
                     continue
                 if inc in CONSOLE_SETUP.get(path, ()):

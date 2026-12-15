@@ -55,6 +55,10 @@ def main():
     p.add_argument('--binary', type=Path, default=Path(os.getenv('EDGE0_BIN_DIR', ROOT/'bin'))/'edge0-infer')
     p.add_argument('--cpus', default='0-7')
     p.add_argument('--shares', default='auto')
+    p.add_argument('--w4', action='store_true', help='只在单步解码使用 W4 稠密矩阵，需先运行 pack-w4')
+    p.add_argument('--w4-file', type=Path, help='自定义 W4 文件，隐含 --w4')
+    p.add_argument('--w4-prime', type=int, default=23, help='8 核时第 6、7 核的 W4 份额，其他核各 10')
+    p.add_argument('--cases', nargs='+', choices=list(FOCUS), help='full-bank 仅运行指定的题目')
     p.add_argument('--no-plan', action='store_true')
     p.add_argument('--no-hint', action='store_true')
     p.add_argument('--perf', action='store_true')
@@ -72,6 +76,7 @@ def main():
     except ValueError as exc:
         p.error(str(exc))
     if (not 2 <= len(cpus) <= 256 or not 1 <= a.runs <= 100 or not 1 <= a.max_tokens <= 4096 or
+            not 1 <= a.w4_prime <= 100 or a.cases and a.action!='full-bank' or
             a.timeout < 1 or a.budget <= 0 or a.perf and a.action != 'full-profile' or
             a.action == 'full-quality' and not 2 <= a.max_tokens <= 128 or
             a.no_plan and a.action in ('full-check', 'full-profile')):
@@ -80,6 +85,13 @@ def main():
           f'复用图 {not a.no_plan}，预读 {not a.no_hint}。', flush=True)
     if a.action == 'full':
         print(f'627 输入、10 步预热、100 步计时，{a.runs} 轮。', flush=True)
+    packed = None
+    if a.w4 or a.w4_file:
+        model = a.model.resolve()
+        packed = (a.w4_file or model.with_name(model.name+'-dense.w4')).resolve()
+        print(f'候选单步解码使用 W4，文件 {packed}，大核份额 {a.w4_prime}。预填充和专家保持原格式。',flush=True)
+        if not a.dry_run and not packed.is_file():
+            p.error('未找到 W4 文件，请先在相同模型目录运行 pack-w4')
     if a.dry_run:
         return
     scratch = Path(os.environ.get('EDGE0_TMPDIR', '/var/tmp'))
@@ -98,8 +110,11 @@ def main():
     def command(action='run', reference=False):
         return options(a.reference if reference else a.model, a.binary, len(cpus), a.budget, action)
 
-    def env(plan=True, profile=False):
-        return settings(scratch, shares, profile, plan and not a.no_plan, not a.no_hint)
+    def env(plan=True, profile=False, reference=False):
+        e = settings(scratch, shares, profile, plan and not a.no_plan, not a.no_hint)
+        if packed and not reference:
+            e.update(EDGE0_W4_DENSE=str(packed), EDGE0_W4_PRIME=str(a.w4_prime))
+        return e
 
     user = ['--user', a.user, '--max-tokens', str(a.max_tokens), '--verbose']
     if a.action == 'full-run':
@@ -115,8 +130,11 @@ def main():
         with (out/'报告.md').open('a', encoding='utf8') as f:
             print(msg+'\n', file=f)
 
-    def run(name, cmd, plan=True, profile=False, routes=None):
-        return launch(out, name, cmd, env(plan, profile), cpus, a.timeout, False, routes)
+    def run(name, cmd, plan=True, profile=False, routes=None, reference=False):
+        return launch(out, name, cmd, env(plan, profile, reference), cpus, a.timeout, False, routes)
+
+    if packed:
+        note(f'候选使用 W4 稠密投影，文件 {packed}，大核份额 {a.w4_prime}。对照禁用 W4。')
 
     if a.action == 'full':
         cmd = command('bench')+['--user-file', str(report_627(out)), '--show-ids',
@@ -180,7 +198,7 @@ def main():
             note('分段执行与复用图的 8 组全词表 logits、词元和解码路由逐项相同。')
     elif a.action == 'full-quality':
         ref, forced = out/'reference', out/'forced'
-        run('reference', command(reference=True)+user+['--out', str(ref)], False)
+        run('reference', command(reference=True)+user+['--out', str(ref)], False, reference=True)
         tokens = json.loads((ref/'tokens.json').read_bytes())
         path = out/'forced.json'
         path.write_text(json.dumps(replay(tokens)), encoding='utf8')
@@ -196,16 +214,18 @@ def main():
     elif a.action == 'full-bank':
         if not a.bank:
             p.error('需要本地 --bank 路径')
-        prompts = ({k:(a.bank/k).read_text(encoding='utf8') for k in FOCUS}
+        prompts = ({k:(a.bank/k).read_text(encoding='utf8') for k in (a.cases or FOCUS)}
                    if a.bank.is_dir() else subset(a.bank))
         for key, content in prompts.items():
+            if a.cases and key not in a.cases:
+                continue
             path = out/(key+'.txt')
             path.write_text(content, encoding='utf8')
             for label, ref in [('reference', True), ('candidate', False)]:
                 name = key+'-'+label
                 cmd = command(reference=ref)+['--user-file', str(path), '--system', SYSTEM,
                                              '--max-tokens', '320', '--verbose']
-                stdout, lines = run(name, cmd, not ref)
+                stdout, lines = run(name, cmd, not ref, reference=ref)
                 if not stdout.read_bytes().strip():
                     raise ValueError('模型未生成有效文本')
                 for phase in ('prefill', 'decode'):

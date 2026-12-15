@@ -1,6 +1,28 @@
-# v0.3.11 平板单会话推理与实测
+# v0.3.12 平板单会话推理与实测
 
-优先用 `full-run`。模型从全部 256 个候选中逐层选 8 个路由专家，完整计算 248,320 项输出。共享专家、40 层和原有主权重都保留。默认读取指定目录的真实 PLE，支持 F16 或 Q8_0。单会话解码目标是每步 100 毫秒，双 N2 的 20 tok/s 另测。
+## W4 稠密投影实验
+
+目标是平板单会话 20 tok/s，即每步 50 毫秒。开发构建在骁龙 8 至尊版上用 Q8_0 PLE 和 W4 稠密投影测得单轮 13.56 tok/s，预填充 44.21 秒，未达标。实际吞吐随缓存、温控和输入变化。双 N2 另测。
+
+先解压通用 aarch64 发行包，进入包目录，使用有 DOTPROD 和 FP16 的 Linux ARM64 CPU。沿用下文准备的 PLE 目录。模型为默认路径时直接运行表中命令，其他路径可设置环境变量 `MODEL` 或加 `--model`。需要 8 核、16 GB 内存的设备、可写的临时目录及约 1.5 GB 额外磁盘空间。Q8_0 PLE 另占约 21.76 GB。
+
+| 操作 | 现成入口 |
+|---|---|
+| 首次生成稠密 W4 文件 | `bash tablet.sh pack-w4` |
+| W4 点积与标量计算的 2,560 行对照 | `bash tablet.sh w4-check` |
+| 内存顺序读取及整数点积带宽，固定 CPU 0 至 7 | `bash tablet.sh bandwidth` |
+| 真实对话 | `bash tablet.sh full-run --w4` |
+| 627 输入，预热 10 步，计时 100 步 | `bash tablet.sh full --w4 --runs 1` |
+| 分段与复用图的全量 logits 和路由核对 | `bash tablet.sh full-check --w4` |
+| 算子、线程、同步、可用时采集 perf | `bash tablet.sh full-profile --w4 --perf` |
+| 相同前缀，原始 F16 与 Q8_0 加 W4 | `bash tablet.sh full-quality --w4 --model /storage/models/gsq-ple-q8 --reference /storage/models/gsq` |
+| 本地题库快速对照 | `bash tablet.sh full-bank --w4 --model /storage/models/gsq-ple-q8 --reference /storage/models/gsq --bank /storage/testbank.jsonl --cases A001 B001` |
+
+如选择 Q8_0 PLE，准备和运行时都要指定同一个模型目录。新文件默认在该目录旁边，名字为目录名加 `-dense.w4`。自定义时，生成用 `--dest`，运行用 `--w4-file`。已有文件不会覆盖。文件表头核对清单中的主模型标识、偏移、大小和矩阵形状，不验证整个文件内容。请使用本机原始 GGUF 生成。去掉 W4 选项即可回到原来的稠密矩阵。
+
+W4 只用于单步解码。预填充仍使用原格式。连续 32 个权重共用一个浮点缩放系数，8 个输出行交错存储，激活动态量化成 8 位后做 NEON 整数点积。词表投影也作近似，仍计算全部 248,320 个分数。每层从 256 个候选实际选 8 个专家，40 层、共享专家和路由器都保留。专家的权重精度和存储方式不变。卷积历史拼接按通道并行。W4 文件按完整映射字节计入预算。此路径不适用于混合设备、NUMA 分片、槽池、LoRA 或批量 MTP 核验。
+
+`ops.csv` 中的 `W4_DENSE` 是重排后的稠密矩阵，`MUL_MAT_ID` 是专家投影。屏障 CPU 占比包含等待其他线程工作和读盘的时间，不能直接从单步墙钟时间中扣除。8 核下 W4 默认给 CPU 6、7 各 23 份，其余各 10 份，可用 `--w4-prime` 单独调节。题库对照的参考组自动禁用 W4。选词一致率与任务评分分开记录。
 
 ## 开始
 

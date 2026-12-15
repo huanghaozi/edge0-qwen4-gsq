@@ -31,7 +31,8 @@ package() {
     if [[ -f $dir/neon-check ]]; then cp "$dir/neon-check" "$pkg/bin/"; fi
     if [[ -f $dir/dot-check ]]; then cp "$dir/dot-check" "$dir/policy-check" "$pkg/bin/"; fi
     cp "$root/tools/"{gsq.sh,gsq_env.sh,gsq_single_node.py,qwen4_bench.py,fetch_gsq.py} "$pkg/tools/"
-    cp "$root/tools/assets/"{qwen4_gsq,asset_common,check_assets,format_gguf,ple_q8}.py "$pkg/tools/assets/"
+    cp "$root/tools/assets/"{qwen4_gsq,asset_common,check_assets,format_gguf,ple_q8,pack_w4}.py "$pkg/tools/assets/"
+    if [[ -f $dir/gsq-pack ]]; then cp "$dir/"{gsq-pack,bandwidth,w4-check} "$pkg/bin/"; fi
     cp -R "$root/tools/validation" "$pkg/tools/"
     cp "$root/tests/fixtures/bench/library-report-prompt-head.txt" "$pkg/tests/fixtures/bench/"
     cp "$root/../"{README.md,LICENSE,NOTICE} "$pkg/"
@@ -56,6 +57,8 @@ package() {
     "$pkg/tablet.sh" turbo --dry-run
     "$pkg/tablet.sh" turbo-profile --perf --dry-run
     "$pkg/tablet.sh" turbo-quality --dry-run
+    "$pkg/tablet.sh" full --w4 --runs 1 --dry-run
+    "$pkg/tablet.sh" full-bank --w4 --cases A001 B001 --dry-run
     "$pkg/tablet.sh" full --dry-run
     "$pkg/tablet.sh" full-check --dry-run
     "$pkg/tablet.sh" full-quality --dry-run
@@ -86,6 +89,13 @@ if [[ $arch == aarch64 ]]; then
     "${CC:-cc}" -O3 -march=armv8.2-a+dotprod+fp16 -ffunction-sections -fdata-sections -Wl,--gc-sections \
         -I"$ggml/include" -I"$ggml/src" -I"$ggml/src/ggml-cpu" "$root/tools/gsq_neon_check.c" -lm -o "$work/base/neon-check"
     "$work/base/neon-check"
+    wflags=(-O3 -march=armv8.2-a+dotprod+fp16 -ffunction-sections -fdata-sections -Wl,--gc-sections -I"$ggml/include")
+    "${CC:-cc}" -std=gnu11 "${wflags[@]}" "$root/tools/gsq_pack.c" \
+        "$work/base/third_party/ggml/src/libggml-base.a" -static-libgcc -lstdc++ -pthread -lm -o "$work/base/gsq-pack"
+    "${CC:-cc}" -std=gnu11 "${wflags[@]}" "$root/tools/gsq_stream.c" -pthread -lm -o "$work/base/bandwidth"
+    "${CXX:-c++}" -std=c++17 "${wflags[@]}" -I"$root/src" -I"$root/include" -I"$ggml/src" \
+        "$root/tools/gsq_w4_check.cpp" -static-libgcc -static-libstdc++ -o "$work/base/w4-check"
+    "$work/base/w4-check"
 fi
 ctest --test-dir "$work/base" -R '^(moe_test_platform|moe_test_exec_runtime|moe_test_exec_rows|moe_test_qwen4_mtp|moe_test_qwen4_fusion|moe_test_edge0_35b_slots_config|moe_test_model_slots_loading|moe_test_exec_budget|moe_test_weights_read_batch|moe_test_edge0_35b_estimate)$' --no-tests=error --output-on-failure
 ctest --test-dir "$work/base" -R '^moe_test_edge0_35b_slots_config$' --repeat until-fail:5 --no-tests=error --output-on-failure

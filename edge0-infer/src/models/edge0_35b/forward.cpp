@@ -4,6 +4,7 @@
 #include "models/edge0_35b/assets.h"
 #include "model/loading.h"
 #include "exec/numa.h"
+#include "exec/packed.h"
 #include "weights/expert_history.h"
 #include <cstdlib>
 #include <filesystem>
@@ -125,6 +126,20 @@ struct ResultOwner final : ForwardResult {
     }
 };
 struct HeadOutput { int layer; ggml_tensor *ids, *scores, *rank; };
+// GGML concat partitions by outer dimension. In a one-token convolution
+// there is only one plane. Distribute the independent channels instead.
+void append_channels(ggml_tensor* dst,int ith,int nth,void*) {
+    const auto* prev=static_cast<const float*>(dst->src[0]->data);
+    const auto* step=static_cast<const float*>(dst->src[1]->data);
+    auto* out=static_cast<float*>(dst->data);
+    const int channels=int(dst->ne[1]);
+    for(int i=channels*ith/nth;i<channels*(ith+1)/nth;++i) {
+        out[4*i]=prev[3*i];
+        out[4*i+1]=prev[3*i+1];
+        out[4*i+2]=prev[3*i+2];
+        out[4*i+3]=step[i];
+    }
+}
 struct Builder {
     std::shared_ptr<model::LoadedModel> model;
     std::shared_ptr<exec::Graph> graph;
@@ -144,6 +159,7 @@ struct Builder {
     std::vector<std::pair<int,ggml_tensor*>> trace_routes = {};
     ggml_tensor* identity = nullptr;
     fusion::Mode fuse = fusion::Mode::off;
+    exec::Packed* packed = nullptr;
     std::int64_t p(const char* key) { return model->assets.definition.parameters.at(key); }
     ggml_tensor* weight(const std::string& name, const std::string& role="base") {
         const auto id=role+":"+name;
@@ -172,6 +188,7 @@ struct Builder {
             return y;
         }
         auto* w=weight(name);
+        if(packed) if(auto* y=packed->apply(c,name,x,ids,w)) return y;
         auto multiply=[&](ggml_tensor* a,ggml_tensor* b) {
             return ids?ggml_mul_mat_id(c,a,b,ids):ggml_mul_mat(c,a,b);
         };
@@ -370,7 +387,14 @@ struct Builder {
         // concat and ggml_gated_delta_net, which are upstream of that write; no other node
         // may read the storage directly, or it could observe the updated state.
         auto* oldconv=take(graph->bind_states(state->convolution));
-        auto* convinput=ggml_concat(c,oldconv,ggml_transpose(c,qkv),0);
+        ggml_tensor* convinput;
+        if(packed && n==1 && kernel==4 && oldconv->type==GGML_TYPE_F32 &&
+           oldconv->ne[0]==3 && oldconv->ne[1]==channels && ggml_is_contiguous(oldconv) &&
+           qkv->type==GGML_TYPE_F32 && qkv->nb[0]==sizeof(float)) {
+            ggml_tensor* args[]={oldconv,qkv};
+            convinput=ggml_custom_4d(c,GGML_TYPE_F32,4,channels,1,1,args,2,append_channels,GGML_N_TASKS_MAX,nullptr);
+            ggml_set_name(convinput,"gsq.append");
+        } else convinput=ggml_concat(c,oldconv,ggml_transpose(c,qkv),0);
         auto* last=ggml_view_2d(c,convinput,kernel-1,channels,convinput->nb[1],n*sizeof(float));
         take(graph->bind_state_write(state->convolution,ggml_cpy(c,last,oldconv)));
         auto* conv=ggml_silu(c,ggml_ssm_conv(c,convinput,weight(prefix+"ssm_conv1d.weight")));
@@ -484,6 +508,7 @@ struct Builder {
 }
 namespace {
 struct Segment : DecodePlan {
+    std::shared_ptr<exec::Packed> pack;
     ggml_tensor* route = nullptr;
     std::vector<std::pair<std::string,ggml_tensor*>> observed;
     std::vector<std::string> updated;
@@ -559,7 +584,22 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
         const bool joined=reuse_plan && std::string(reuse_plan)=="1" && decode && n==1 && outputs.size()==1 &&
             groups<=512 && !history && !cancel && !model->numa && !teacher.is_open() && !model->assets.indexes.count("lora") &&
             r.observe.empty() && r.plan_mode==PlanMode::automatic && fuse==fusion::Mode::exact;
-        const std::string key=std::string("aux.qwen4_decode")+(advise?".io":"")+(r.route_trace.empty()?"":".trace");
+        const char* dense=std::getenv("EDGE0_W4_DENSE");
+        const bool use_pack=decode && dense && *dense;
+        std::shared_ptr<exec::Packed> pack;
+        if(use_pack) {
+            if(history || model->numa || model->assets.indexes.count("lora") || teacher.is_open() || !r.observe.empty() ||
+               model->options.at("routing")!="actual" || model->mixed || (batch && batch[0]=='1') ||
+               ggml_backend_get_default_buffer_type(backend->handle())!=ggml_backend_cpu_buffer_type())
+                throw Error{ErrorCategory::unsupported,"W4 requires resident CPU, actual routing and no adapters or observations"};
+            pack=take(states.get<exec::Packed>("aux.w4"));
+            if(!pack) {
+                pack=std::make_shared<exec::Packed>();
+                pack->load(dense,model->assets.indexes.at("base").file.sha256,budget);
+                check(states.put("aux.w4",pack));
+            }
+        }
+        const std::string key=std::string("aux.qwen4_decode")+(advise?".io":"")+(r.route_trace.empty()?"":".trace")+(pack?".w4":"");
         result->persistent=joined;
         for(int first=0, end=0; first<40; first=end) {
             end=joined ? 40 : (decode || pair) ? (first/4+1)*4 : first+1;
@@ -588,6 +628,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
             }
             if(!seg) {
             seg=std::make_shared<Segment>();
+            seg->pack=pack;
             const size_t capacity=decode && fuse!=fusion::Mode::off && r.observe.empty() && !model->numa &&
                 !model->assets.indexes.count("lora") ? 384 : 1024;
             auto graph=take(exec::create_graph(budget,backend,r.phase,capacity*(end-first))); auto* c=graph->context(); check(graph->set_token_count(n));
@@ -597,6 +638,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
             auto* causal=joined?ggml_view_2d(c,input,maximum,n,input->nb[1],0):input;
             Builder b{model,graph,c,r,kv,states,{}, {},n,float(d.numeric_parameters.at("qwen4exp.attention.layer_norm_rms_epsilon")),positions,causal,nullptr,{}, {}};
             if(joined) b.rows=take(graph->input("rows",{GGML_TYPE_I64,{n}}));
+            b.packed=pack.get();
             b.fuse=fuse;
             ggml_tensor* x;
             if(!first) {

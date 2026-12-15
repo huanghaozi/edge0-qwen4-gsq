@@ -4,6 +4,10 @@
 
 [编译好的 Linux 发行包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases) · [可选预测头](https://huggingface.co/huanghaozi/edge0-qwen4-gsq-prerouter) · [上游主模型](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [配置参考](edge0-infer/docs/configuration.md)
 
+## v0.3.12 平板 W4 稠密矩阵
+
+使用 [通用 aarch64 包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/download/v0.3.12/edge0-gsq-linux-aarch64.tar.gz)。进入包目录后，先运行 `bash tablet.sh pack-w4`，再用 `bash tablet.sh full-run --w4` 问答。原始 GGUF 保留。每层维持 8 个专家和完整词表。Q8_0 PLE 搭配 W4 的开发构建单轮解码 13.56 tok/s，平板 20 tok/s 仍待实现。使用方法和评测脚本见[平板中文指南](edge0-infer/tablet.zh-CN.md)。
+
 ## v0.3.11 平板完整路由
 
 使用 [通用 aarch64 发行包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/download/v0.3.11/edge0-gsq-linux-aarch64.tar.gz)，在已有的 Debian 环境中用 **`bash tablet.sh full-run`** 问答，**`bash tablet.sh full`** 三轮测速。保留每层 8 个路由专家和完整词表。默认模型目录为 `/storage/models/gsq`。可选 **`bash tablet.sh ple-q8`** 单独量化 PLE，保留原模型。详见[平板中文指南](edge0-infer/tablet.zh-CN.md)中的质量对照、同步分析与 perf 脚本。
