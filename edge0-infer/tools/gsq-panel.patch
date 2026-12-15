@@ -1,0 +1,167 @@
+--- a/third_party/ggml/src/ggml-cpu/iqp.cpp
++++ b/third_party/ggml/src/ggml-cpu/iqp.cpp
+@@ -45,4 +45,9 @@
+               "wrong iqp_x8 block size/padding");
+
++#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
++#define GSQ_IQP_ARM
++#include "gsq-panel.h"
++#endif
++
+ // feed the activations to VNNI as unsigned bytes (y + 128) and correct with bias[]; without VNNI the kernels use the maddubs sign trick instead and bias[] is not filled
+ #if defined(__AVX2__) && ((defined(__AVX512VNNI__) && defined(__AVX512VL__)) || defined(__AVXVNNI__))
+@@ -102,5 +107,8 @@
+                                        uint64_t               g3,
+                                        uint32_t               signs) {
+-#if defined(__AVX2__)
++#ifdef GSQ_IQP_ARM
++    gsq_iqp_sign(dst, g0, g1, signs);
++    gsq_iqp_sign(dst+16, g2, g3, signs >> 16);
++#elif defined(__AVX2__)
+     const __m256i g = _mm256_set_epi64x((int64_t) g3, (int64_t) g2, (int64_t) g1, (int64_t) g0);
+     const __m256i m = iqp_sign_mask(iqp_sign_bytes(signs));
+@@ -132,5 +140,8 @@
+                                        uint32_t               g3b,
+                                        uint32_t               signs) {
+-#if defined(__AVX2__)
++#ifdef GSQ_IQP_ARM
++    gsq_iqp_sign(dst, g0a | ((uint64_t)g0b << 32), g1a | ((uint64_t)g1b << 32), signs);
++    gsq_iqp_sign(dst+16, g2a | ((uint64_t)g2b << 32), g3a | ((uint64_t)g3b << 32), signs >> 16);
++#elif defined(__AVX2__)
+     const __m256i g = _mm256_setr_epi32((int32_t) g0a, (int32_t) g0b, (int32_t) g1a, (int32_t) g1b, (int32_t) g2a,
+                                         (int32_t) g2b, (int32_t) g3a, (int32_t) g3b);
+@@ -187,5 +198,10 @@
+ // 32 values from 16 packed nibbles through the kvalues_iq4nl lookup: low nibbles first, then high
+ static inline void iqp_store_iq4_x32(int8_t * GGML_RESTRICT dst, const uint8_t * GGML_RESTRICT qs) {
+-#if defined(__AVX2__)
++#ifdef GSQ_IQP_ARM
++    const auto q = vld1q_u8(qs);
++    const auto lut = vld1q_s8(kvalues_iq4nl);
++    vst1q_s8(dst, vqtbl1q_s8(lut,vandq_u8(q,vdupq_n_u8(15))));
++    vst1q_s8(dst+16, vqtbl1q_s8(lut,vshrq_n_u8(q,4)));
++#elif defined(__AVX2__)
+     const __m128i q   = _mm_loadu_si128((const __m128i *) qs);
+     const __m128i lut = _mm_loadu_si128((const __m128i *) kvalues_iq4nl);
+@@ -604,5 +620,7 @@
+         }
+
+-#if defined(__AVX2__)
++#ifdef GSQ_IQP_ARM
++        gsq_iqp_pack(dst->qs, vals);
++#elif defined(__AVX2__)
+         for (int grp = 0; grp < QK_K / 32; grp++) {
+             iqp_interleave_x8(dst->qs + grp * 256, vals, grp * 32);
+@@ -754,5 +772,9 @@
+         }
+
++#ifdef GSQ_IQP_ARM
++        gsq_iqp_tile(nb, s + y * 4 * bs, bs, b_ptr_start, a_ptr, nc);
++#else
+         iqp_gemm_tile_4_generic(nb, s + y * 4 * bs, bs, b_ptr_start, a_ptr, nc);
++#endif
+     }
+ }
+@@ -774,5 +796,9 @@
+     }
+
++#ifdef GSQ_IQP_ARM
++    gsq_iqp_tile(nb, s, bs, (const block_iqp_x8 *) vx, a_ptr, nc);
++#else
+     iqp_gemm_tile_4_generic(nb, s, bs, (const block_iqp_x8 *) vx, a_ptr, nc);
++#endif
+ }
+
+@@ -1055,5 +1081,19 @@
+     const struct ggml_tensor * src1 = dst->src[1];
+
++#ifdef GSQ_IQP_ARM
++    static const char * flag = getenv("EDGE0_GSQ_PANEL");
++    const bool affine = (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)
++        && src0->ne[0] <= 8192 && dst->op == GGML_OP_MUL_MAT;
++    if (src0->type == GGML_TYPE_Q8_0) {
++        return flag && !strcmp(flag, "1") && dst->op == GGML_OP_MUL_MAT &&
++            src0->ne[0] % 32 == 0 && src0->ne[1] % 4 == 0 &&
++            src0->ne[2]==1 && src0->ne[3]==1 && src1->ne[2]==1 && src1->ne[3]==1 &&
++            ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
++            dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst);
++    }
++    if (!affine && !iqp_type_supported(src0->type)) {
++#else
+     if (!iqp_type_supported(src0->type)) {
++#endif
+         return false;
+     }
+@@ -1070,7 +1110,13 @@
+     }
+
++#ifdef GSQ_IQP_ARM
++    if (!flag || strcmp(flag, "1") || (dst->op == GGML_OP_MUL_MAT_ID && dst->src[2]->ne[1] < 8)) {
++        return false;
++    }
++#else
+     if (!ggml_cpu_has_avx2()) {
+         return false;
+     }
++#endif
+
+     if (src1->type != GGML_TYPE_F32) {
+@@ -1188,4 +1234,7 @@
+
+ size_t ggml_cpu_iqp_scratch_size(const struct ggml_tensor * dst) {
++#ifdef GSQ_IQP_ARM
++    if (dst->src[0]->type == GGML_TYPE_Q8_0) return GGML_PAD((dst->src[0]->ne[0]/32)*sizeof(gsq_q8_rows),64);
++#endif
+     return GGML_PAD((dst->src[0]->ne[0] / QK_K) * sizeof(block_iqp_x8), 64);
+ }
+@@ -1202,5 +1251,12 @@
+     const int64_t nblocks = ne00 / QK_K;
+
++#ifdef GSQ_IQP_ARM
++    const bool q8 = src0->type == GGML_TYPE_Q8_0;
++    const size_t nbw1 = ggml_row_size(q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_Q8_K, ne10);
++    const int width = q8 ? 4 : IQP_NB_ROWS;
++#else
++    const int width = IQP_NB_ROWS;
+     const size_t nbw1 = ggml_row_size(GGML_TYPE_Q8_K, ne10);
++#endif
+     const size_t nbw2 = nbw1 * ne11;
+
+@@ -1215,5 +1271,5 @@
+     const int64_t nrows = ne11;
+
+-    const int64_t ngroups = ne01 / IQP_NB_ROWS;
++    const int64_t ngroups = ne01 / width;
+
+     // aim for 4 chunks per thread; the caller has already reset the chunk counter
+@@ -1230,7 +1286,29 @@
+
+         for (int64_t g = g0; g < g1; g++) {
+-            const int64_t r = g * IQP_NB_ROWS;
+-
++            const int64_t r = g * width;
++
++#ifdef GSQ_IQP_ARM
++            if (q8) {
++                auto * tile = reinterpret_cast<gsq_q8_rows *>(panel);
++                gsq_pack_q8(tile, (const block_q8_0 *) src0->data + r*(ne00/32), ne00/32);
++                gsq_q8_rows_run((float *) dst->data+r, ne01, tile, (const block_q8_0 *) params->wdata, ne00/32, nrows);
++                continue;
++            }
++            if (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) {
++                gsq_min mins[32];
++                const char * src = (const char *) src0->data + r * nb01;
++                if (src0->type == GGML_TYPE_Q4_K)
++                    gsq_affine_pack<block_q4_K>(src, nb01, nblocks, panel, mins);
++                else
++                    gsq_affine_pack<block_q5_K>(src, nb01, nblocks, panel, mins);
++                for (int64_t i = 0; i < ne12; i++) {
++                    auto * out = (float *) ((char *) dst->data + i * nb2) + r;
++                    auto * in = (const block_q8_K *) ((const char *) params->wdata + i * nbw2);
++                    gsq_affine_rows(nblocks, out, nb1 / nb0, panel, mins, in, nrows);
++                }
++                continue;
++            }
++#endif
+             iqp_decode_panel_8(src0->type, (const char *) src0->data + r * nb01, nb01, nblocks, panel);
+
+             for (int64_t i12 = 0; i12 < ne12; i12++) {

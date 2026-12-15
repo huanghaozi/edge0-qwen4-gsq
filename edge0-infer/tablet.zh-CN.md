@@ -1,8 +1,35 @@
-# v0.3.13 平板单会话推理与实测
+# v0.3.14 平板单会话推理与实测
+
+## 长文预填充和复读检测
+
+解压[通用 ARM64 包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/download/v0.3.14/edge0-gsq-linux-aarch64.tar.gz)，在已有 Debian 环境进入包目录。将 `MODEL` 指向已组装的模型。使用 Q8_0 PLE 时指向转换后的目录。首次使用 W4 先运行 `bash tablet.sh pack-w4`。可沿用 v0.3.12 或 v0.3.13 生成的同模型 W4 文件。
+
+| 目的 | 直接运行 |
+|---|---|
+| 校验分块点积、反量化和尾块 | `bash tablet.sh panel-check` |
+| 本地题库的 A001、B001 合并为一次请求 | `bash tablet.sh full-long --rapid --bank /storage/testbank.jsonl --max-tokens 1536` |
+| 同一份材料，完整 8 专家 W4 | `bash tablet.sh full-long --w4 --bank /storage/testbank.jsonl --max-tokens 1536` |
+| 再加第三份材料 | `bash tablet.sh full-long --rapid --bank /storage/testbank.jsonl --cases A001 B001 C001 --max-tokens 1024` |
+| 读取自己的 UTF-8 文本和任务 | `bash tablet.sh full-long --rapid --prompt-file /storage/long.txt` |
+| 使用旧预填充做对照 | `bash tablet.sh full-long --rapid --no-panel --prompt-file /storage/long.txt` |
+| 拆分算子耗时 | `bash tablet.sh full-long --rapid --op-profile --prompt-file /storage/long.txt` |
+
+`--bank` 也接受本地导出题目目录。脚本保留材料、替换原子题为联合评审任务。不同数量材料的任务要求有区别。比较速度和质量时保持输入、输出上限和模式一致。每次调用启动独立进程，禁用跨请求前缀复用。使用真实结束符，不忽略 EOS，不加重复惩罚。默认上限 768 个 token。触及上限会提示检查漏答。生成 ID 单独写入本机 stderr 日志，避免保存全部 logits。原文、日志和答案均可能包含敏感数据，不要上传。
+
+### 如何读 long.csv
+
+* `input_tokens / prefill_s` 是预填充吞吐。首词前计时不含模型加载。解码吞吐按生成后续词的全部时间计算，和短测预热后计时口径不同。`stop=length` 表示达到输出上限，`end_of_generation` 表示自然结束。请同时检查 answer.txt 的内容和完整性。
+* 文字采用 Unicode NFKC，忽略大小写、标点和空白，保留字母、汉字和数字。`rep12` 统计输出内滑动的连续 12 字窗口，首次之后再次出现的次数除以全部窗口数。另有 4 字和 32 字对照。`token_rep4` 对实际生成的 token ID 做相同统计，排除末尾结束符。窗口不足时留空。
+* `loop_rate` 检查长度 1～128 字的片段连续重复至少三次，且整段至少 24 字。首次出现不算复读，后续重复位置按并集计数，再除以输出总字数。`loop_hit` 是该条是否命中，`longest_loop` 是含首份的最长连续循环长度。`duplicate_sentences` 为长度至少 12 字的重复整句数。
+* 同一个术语或表格标题会提高短窗口重复率。零连续循环仅表示在已生成范围内未触发该规则。语义绕圈、换说法重复、事实错误和漏答仍需看原文。不要把一个样本的重复字符占比当成整套题的异常样本比例。
+
+### 预填充变化
+
+ARM64 的批量路径让多个位置共享展开后的 IQ 专家矩阵，分块处理 IQ、Q4_K、Q5_K 和 Q8_0 稠密投影，按通道并行拼接卷积历史。批量不足时回退。保留输入阶段全部 8 个专家和权重格式。累加顺序不同，浮点舍入可能改变路由和后续文本。原有单步解码选项不变。`--w4`、`--rapid` 和 `full-long` 默认打开批量路径，`--no-panel` 关闭。与原始 F16 自动对照时参考组始终关闭。
 
 ## 先选模式
 
-使用 [通用 ARM64 包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/download/v0.3.13/edge0-gsq-linux-aarch64.tar.gz)，进入解压目录。平板上已有模型时，请把 `MODEL` 设为实际模型目录，默认是 `/storage/models/gsq`。使用 Q8_0 PLE 时选转换后的目录。首次使用 W4 先执行一次 `bash tablet.sh pack-w4`。兼容 v0.3.12 的 W4 文件。
+默认模型目录是 `/storage/models/gsq`。也可在下列运行命令中加 `--model` 指定其他模型目录。
 
 | 需求 | 命令 | 解码行为 |
 |---|---|---|
@@ -19,7 +46,7 @@
 
 对照两行命令假定 `MODEL` 指向 Q8_0 目录且与原版共用同一主权重。参考组自动关闭 W4 和相关近似。结果目录含原文，请保存在本机。正式测速不带 profiler，先看 answer.txt 是否连贯。预填充另记，不能将解码吞吐当作整次请求速度。
 
-**精度代价**　开发构建在骁龙 8 至尊版、Q8_0 PLE 下单轮解码 20.92 tok/s，预填充 43.20 秒。单轮仅供参考，设备温控、上下文和文件缓存会影响结果。长输入与专业问答请优先对照完整专家模式。平板数字不能推算双 N2 吞吐。
+**精度代价**　v0.3.13 在骁龙 8 至尊版、Q8_0 PLE 下三轮短测解码中位数 20.02 tok/s。长输入与专业问答请优先对照完整专家模式。平板数字不能推算双 N2 吞吐。
 
 * 两种 W4 模式都按行原位更新单步递归状态，省去每步约 60 MiB 的中间状态复制。预填充沿用原图。PLE 仍按实际 token 查表。
 * rapid 在每层对 256 个路由分数选前 8 个，保留原来的八项归一化分母。按从 0 开始的层号，0、1、2、39 层执行 4 个，4～34 的偶数层执行 2 个，其他层执行 3 个。选用的路由权重乘 1.08，40 层合计执行 108 个路由专家，原版为 320 个。共享专家保留。路由权重按 32 个元素一组量化成 8 位，不使用预测头。

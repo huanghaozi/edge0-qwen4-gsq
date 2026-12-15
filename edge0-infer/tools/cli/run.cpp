@@ -307,20 +307,21 @@ int run_turns(const std::string& turns_file, const std::string& replay_file, con
 }
 
 // One text for --help and for the usage error, so the two cannot drift apart.
-const char* const run_usage="Usage: edge0-infer run --model <directory> (--user <text> [--system <text>] | --user-file <file> [--system <text>] | --tokens <json> [--fresh-graphs] | --turns <json> | --replay <blocks.json>) [--route-trace <file>] [--skip-checkpoint-restore] [--skip-block-rollback (development)] [--logprobs <top-count>] [--out <directory>] [--check <directory>] [--max-tokens <n>] [--context <n>] [--prefill-chunk <n>] [--device <cpu|metal|vulkan>] [--prefill-device <cpu|metal|vulkan>] [--stage-policy <name>] [--threads <n>] [--prefill-threads <n>] [--memory-budget <bytes>] [--model-option <name=value>] [--verbose]";
+const char* const run_usage="Usage: edge0-infer run --model <directory> (--user <text> [--system <text>] | --user-file <file> [--system <text>] | --tokens <json> [--fresh-graphs] | --turns <json> | --replay <blocks.json>) [--show-ids] [--route-trace <file>] [--skip-checkpoint-restore] [--skip-block-rollback (development)] [--logprobs <top-count>] [--out <directory>] [--check <directory>] [--max-tokens <n>] [--context <n>] [--prefill-chunk <n>] [--device <cpu|metal|vulkan>] [--prefill-device <cpu|metal|vulkan>] [--stage-policy <name>] [--threads <n>] [--prefill-threads <n>] [--memory-budget <bytes>] [--model-option <name=value>] [--verbose]";
 
 int run_command(int argc,char** argv) {
     try {
         edge0::RuntimeOptions runtime_options;
         bool skip_rollback=false;
         std::string directory,backend="cpu",token_file,user,system,out,check,route_trace,turns_file,replay_file;
-        bool has_user=false,fresh=false,verbose=false,skip_restore=false;
+        bool has_user=false,fresh=false,verbose=false,skip_restore=false,show_ids=false;
         edge0::LoadOverrides load; edge0::GenerationOverrides overrides;
         for(int i=2;i<argc;++i) {
             const std::string arg=argv[i];
             if(arg=="--help") { std::cout<<run_usage<<cli::sampling_help()<<"\nDefaults use model recommendations. A supplied seed restarts for every turn.\n"; return 0; }
             if(arg=="--skip-block-rollback") {skip_rollback=true;continue;}
             if(arg=="--skip-checkpoint-restore") {skip_restore=true;continue;}
+            if(arg=="--show-ids") { show_ids=true;continue; }
             if(arg=="--verbose") { verbose=true; continue; }
             if(arg=="--fresh-graphs") { fresh=true; continue; }
             if(i+1>=argc) throw std::runtime_error("Missing run argument: "+arg);
@@ -348,6 +349,8 @@ int run_command(int argc,char** argv) {
         }
         if(directory.empty()||(int(has_user)+int(!token_file.empty())+int(!turns_file.empty())+int(!replay_file.empty())!=1)||!cli::device_family(backend)||(!system.empty()&&!has_user))
             throw std::runtime_error(std::string(run_usage)+cli::sampling_help());
+        if(show_ids && (!turns_file.empty() || !replay_file.empty()))
+            throw std::runtime_error("--show-ids supports single requests only");
         if(fresh&&has_user)throw std::runtime_error("--fresh-graphs requires --tokens");
         if(!out.empty()&&std::filesystem::exists(out))throw std::runtime_error("Output directory already exists");
         std::string device;
@@ -391,6 +394,11 @@ int run_command(int argc,char** argv) {
         const auto vocabulary = generated.vocabulary;
         auto report=cli::with_runtime(checked_summary(generated,take(edge0::memory_snapshot(runtime)),take(edge0::query_model(model)).loading),runtime);
         std::cerr<<report;
+        if(show_ids) {
+            std::ostringstream ids;
+            cli::array(ids,result.generated);
+            std::cerr<<"\nGSQ_GENERATED "<<ids.str()<<'\n';
+        }
         if(!out.empty()) {
             std::filesystem::create_directories(out);
             std::ostringstream metadata;metadata<<"{\"input\":";cli::array(metadata,result.input);

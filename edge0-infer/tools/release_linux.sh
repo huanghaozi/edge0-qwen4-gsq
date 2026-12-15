@@ -32,7 +32,7 @@ package() {
     if [[ -f $dir/dot-check ]]; then cp "$dir/dot-check" "$dir/policy-check" "$pkg/bin/"; fi
     cp "$root/tools/"{gsq.sh,gsq_env.sh,gsq_single_node.py,qwen4_bench.py,fetch_gsq.py} "$pkg/tools/"
     cp "$root/tools/assets/"{qwen4_gsq,asset_common,check_assets,format_gguf,ple_q8,pack_w4}.py "$pkg/tools/assets/"
-    if [[ -f $dir/gsq-pack ]]; then cp "$dir/"{gsq-pack,bandwidth,w4-check} "$pkg/bin/"; fi
+    if [[ -f $dir/gsq-pack ]]; then cp "$dir/"{gsq-pack,bandwidth,w4-check,panel-check} "$pkg/bin/"; fi
     cp -R "$root/tools/validation" "$pkg/tools/"
     cp "$root/tests/fixtures/bench/library-report-prompt-head.txt" "$pkg/tests/fixtures/bench/"
     cp "$root/../"{README.md,LICENSE,NOTICE} "$pkg/"
@@ -59,6 +59,8 @@ package() {
     "$pkg/tablet.sh" turbo-quality --dry-run
     "$pkg/tablet.sh" full --w4 --runs 1 --dry-run
     "$pkg/tablet.sh" full --rapid --runs 1 --dry-run
+    "$pkg/tablet.sh" full-long --rapid --bank /not-read --dry-run
+    "$pkg/tablet.sh" full-long --w4 --prompt-file /not-read --no-panel --dry-run
     "$pkg/tablet.sh" full-check --rapid --no-screen --f32-router --dry-run
     "$pkg/tablet.sh" full-bank --w4 --cases A001 B001 --dry-run
     "$pkg/tablet.sh" full --dry-run
@@ -79,6 +81,8 @@ if [[ $arch == aarch64 ]]; then
     ggml="$work/src/third_party/ggml"
     arm="$ggml/src/ggml-cpu/arch/arm"
     patch --batch -d "$work/src" -p1 < "$root/tools/gsq-n2.patch"
+    patch --batch -d "$work/src" -p1 < "$root/tools/gsq-panel.patch"
+    cp "$root/tools/gsq-panel.h" "$ggml/src/ggml-cpu/"
     cp "$arm/quants.c" "$work/quants.n2"
     cp "$root/tools/gsq-neon.h" "$arm/"
     printf '\n#ifdef GGML_GSQ_NEON\n#include "gsq-neon.h"\n#endif\n' >> "$arm/quants.c"
@@ -98,6 +102,10 @@ if [[ $arch == aarch64 ]]; then
     "${CXX:-c++}" -std=c++17 "${wflags[@]}" -I"$root/src" -I"$root/include" -I"$ggml/src" \
         "$root/tools/gsq_w4_check.cpp" -static-libgcc -static-libstdc++ -o "$work/base/w4-check"
     "$work/base/w4-check"
+    "${CXX:-c++}" -std=c++17 "${wflags[@]}" -I"$ggml/src" -I"$ggml/src/ggml-cpu" \
+        "$root/tools/gsq_panel_check.cpp" "$work/base/third_party/ggml/src/libggml-base.a" \
+        -static-libgcc -static-libstdc++ -pthread -lm -o "$work/base/panel-check"
+    "$work/base/panel-check"
 fi
 ctest --test-dir "$work/base" -R '^(moe_test_platform|moe_test_exec_runtime|moe_test_exec_rows|moe_test_qwen4_mtp|moe_test_qwen4_fusion|moe_test_edge0_35b_slots_config|moe_test_model_slots_loading|moe_test_exec_budget|moe_test_weights_read_batch|moe_test_edge0_35b_estimate)$' --no-tests=error --output-on-failure
 ctest --test-dir "$work/base" -R '^moe_test_edge0_35b_slots_config$' --repeat until-fail:5 --no-tests=error --output-on-failure

@@ -13,6 +13,7 @@ from tablet import ROOT, append_csv, cpu_list, environment, fields, launch
 from fusion_ab import audit, profile_rows, report_627, window
 from tablet_turbo import DEFAULT_USER, decode, quality_rows, replay, split_weights
 from tablet_subset import FOCUS, SYSTEM, subset
+import repetition
 from assets.format_gguf import Reader
 
 
@@ -52,7 +53,7 @@ def checked(row, budget):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action', choices=['full', 'full-run', 'full-check', 'full-profile', 'full-quality', 'full-bank'])
+    p.add_argument('action', choices=['full', 'full-run', 'full-check', 'full-profile', 'full-quality', 'full-bank', 'full-long'])
     p.add_argument('--model', type=Path, default=Path(os.getenv('MODEL', '/storage/models/gsq')))
     p.add_argument('--reference', type=Path, help='原始 F16 模型目录，用于同前缀或题库对照')
     p.add_argument('--binary', type=Path, default=Path(os.getenv('EDGE0_BIN_DIR', ROOT/'bin'))/'edge0-infer')
@@ -65,25 +66,35 @@ def main():
     p.add_argument('--no-delta', action='store_true', help='关闭 W4 的原位递归状态更新，改用原始实现')
     p.add_argument('--w4-file', type=Path, help='自定义 W4 文件，隐含 --w4')
     p.add_argument('--w4-prime', type=int, default=23, help='8 核时第 6、7 核的 W4 份额，其他核各 10')
-    p.add_argument('--cases', nargs='+', choices=list(FOCUS), help='full-bank 仅运行指定的题目')
+    p.add_argument('--cases', nargs='+', choices=list(FOCUS), help='选择题目，full-long 默认合并 A001、B001')
+    p.add_argument('--prompt-file', type=Path, help='full-long 使用自己的 UTF-8 输入文件')
+    p.add_argument('--no-panel', action='store_true', help='恢复逐列预填充和原始卷积拼接')
+    p.add_argument('--op-profile', action='store_true', help='full-long 记录算子时间')
     p.add_argument('--no-plan', action='store_true')
     p.add_argument('--no-hint', action='store_true')
     p.add_argument('--perf', action='store_true')
     p.add_argument('--user', default=DEFAULT_USER)
-    p.add_argument('--max-tokens', type=int, default=48)
+    p.add_argument('--max-tokens', type=int, default=None)
     p.add_argument('--budget', type=int, default=16_000_000_000)
     p.add_argument('--runs', type=int, default=3)
     p.add_argument('--timeout', type=int, default=1800)
     p.add_argument('--dry-run', action='store_true')
     p.add_argument('--bank', type=Path, help='本地 JSONL 题库或由 tablet_subset.py 导出的目录')
     a = p.parse_args()
+    long_run = a.action=='full-long'
+    if a.max_tokens is None:
+        a.max_tokens = 768 if long_run else 48
+    if long_run and (bool(a.prompt_file)==bool(a.bank) or a.prompt_file and a.cases):
+        p.error('full-long 需指定 --prompt-file 或 --bank，只有题库可指定 --cases')
+    if not long_run and (a.prompt_file or a.op_profile):
+        p.error('--prompt-file 和 --op-profile 仅适用于 full-long')
     try:
         cpus = cpu_list(a.cpus)
         shares = weights(cpus, a.shares)
     except ValueError as exc:
         p.error(str(exc))
     if (not 2 <= len(cpus) <= 256 or not 1 <= a.runs <= 100 or not 1 <= a.max_tokens <= 4096 or
-            not 1 <= a.w4_prime <= 100 or a.cases and a.action!='full-bank' or
+            not 1 <= a.w4_prime <= 100 or a.cases and a.action not in ('full-bank','full-long') or
             a.timeout < 1 or a.budget <= 0 or a.perf and a.action != 'full-profile' or
             a.action == 'full-quality' and not 2 <= a.max_tokens <= 128 or
             a.no_plan and a.action in ('full-check', 'full-profile')):
@@ -105,6 +116,10 @@ def main():
         print(f'候选单步解码使用 W4，文件 {packed}，大核份额 {a.w4_prime}。预填充和专家保持原格式。',flush=True)
         if not a.dry_run and not packed.is_file():
             p.error('未找到 W4 文件，请先在相同模型目录运行 pack-w4')
+    panel = not a.no_panel and (packed is not None or long_run)
+    print(f'批量预填充 {panel}。', flush=True)
+    if long_run:
+        print(f'自然生成，最多 {a.max_tokens} 个 token，算子计时 {a.op_profile}。', flush=True)
     if a.dry_run:
         return
     scratch = Path(os.environ.get('EDGE0_TMPDIR', '/var/tmp'))
@@ -125,6 +140,10 @@ def main():
 
     def env(plan=True, profile=False, reference=False):
         e = settings(scratch, shares, profile, plan and not a.no_plan, not a.no_hint)
+        if panel and not reference:
+            e['EDGE0_GSQ_PANEL'] = '1'
+        if a.op_profile:
+            e['EDGE0_GSQ_PROFILE'] = '1'
         if packed and not reference:
             e.update(EDGE0_W4_DENSE=str(packed), EDGE0_W4_PRIME=str(a.w4_prime),
                      EDGE0_W4_INPLACE=str(int(not a.no_delta)), EDGE0_W4_RAPID=str(int(a.rapid)),
@@ -152,7 +171,30 @@ def main():
     if packed:
         note(f'候选使用 W4，{mode}，原位更新 {not a.no_delta}，文件 {packed}，大核份额 {a.w4_prime}。对照禁用 W4。')
 
-    if a.action == 'full':
+    if long_run:
+        prompt = (a.prompt_file.read_text(encoding='utf-8-sig') if a.prompt_file
+                  else repetition.prompt(a.bank,a.cases or ['A001','B001']))
+        if not prompt.strip():
+            p.error('长文输入为空')
+        path = out/'input.txt'
+        path.write_bytes(prompt.encode('utf8'))
+        cmd = command()+['--user-file',str(path),'--system',SYSTEM,'--max-tokens',str(a.max_tokens),
+                         '--verbose','--show-ids']
+        stdout, lines = run('long',cmd)
+        stats = repetition.analyze_run(stdout,lines,a.budget)
+        append_csv(out/'long.csv',dict(panel=int(panel),rapid=int(a.rapid),profile=int(a.op_profile),**stats))
+        if a.op_profile:
+            profile_rows(out,'long',lines)
+        (out/'answer.txt').write_bytes(stdout.read_bytes())
+        note(f"输入 {stats['input_tokens']}，预填充 {stats['prefill_s']:.3f} 秒，"
+             f"{stats['prefill_tok_s']:.2f} tok/s。生成 {stats['generated']}，结束原因 {stats['stop']}。")
+        def ratio(k):
+            return '样本过短' if stats[k] is None else f'{stats[k]:.3%}'
+        note(f"重复 12 字窗口 {ratio('rep12')}，重复 4 词元窗口 {ratio('token_rep4')}，"
+             f"连续循环占比 {ratio('loop_rate')}，最长循环 {stats['longest_loop']} 字。")
+        if stats['stop']=='length':
+            note('触及输出上限，需检查答案是否写完，无法观察上限之后的行为。')
+    elif a.action == 'full':
         cmd = command('bench')+['--user-file', str(report_627(out)), '--show-ids',
                                 '--warmup', '10', '--ntok', '100', '--runs', '1']
         rates, previous = [], None

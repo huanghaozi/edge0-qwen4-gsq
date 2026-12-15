@@ -4,6 +4,10 @@
 
 [编译好的 Linux 发行包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases) · [可选预测头](https://huggingface.co/huanghaozi/edge0-qwen4-gsq-prerouter) · [上游主模型](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [配置参考](edge0-infer/docs/configuration.md)
 
+## v0.3.14 平板长文预填充和复读检查
+
+[通用 ARM64 发行包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/download/v0.3.14/edge0-gsq-linux-aarch64.tar.gz)新增批量矩阵乘和卷积历史并行拼接。准备 W4 文件后，运行 `bash tablet.sh full-long --rapid --prompt-file /storage/long.txt`，自动记录预填充时间、连续循环、重复字串与 token 窗口、截断及完整回答。加 `--no-panel` 对照旧路径。详见[中文说明](edge0-infer/tablet.zh-CN.md)。
+
 ## v0.3.13 平板近似解码
 
 使用 [通用 aarch64 包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/download/v0.3.13/edge0-gsq-linux-aarch64.tar.gz)。在模型目录已配置的前提下，首次运行 `bash tablet.sh pack-w4`，随后用 `bash tablet.sh full-run --rapid` 问答，或 `bash tablet.sh full --rapid` 进行三轮测速。该模式每层选 8 个路由专家，执行 2～4 个，并采用 Q8 路由、词表粗筛和 W4 稠密投影。会改变输出。保留 8 个专家和全维词表投影可用 `bash tablet.sh full-run --w4`。[中文指南与质量对照](edge0-infer/tablet.zh-CN.md)

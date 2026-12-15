@@ -10,7 +10,7 @@ fi
 export EDGE0_TMPDIR=${EDGE0_TMPDIR:-/var/tmp}
 case ${1:-} in
     pack-w4) shift; exec python3 -X utf8 -B "$root/tools/assets/pack_w4.py" "$@" ;;
-    bandwidth|w4-check)
+    bandwidth|w4-check|panel-check)
         name=$1; shift
         exe="${EDGE0_BIN_DIR:-$root/bin}/$name"
         [[ -x $exe ]] || { echo "请使用 aarch64 通用发行包。" >&2; exit 2; }

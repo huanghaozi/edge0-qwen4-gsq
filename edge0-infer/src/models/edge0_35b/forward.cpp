@@ -140,6 +140,25 @@ void append_channels(ggml_tensor* dst,int ith,int nth,void*) {
         out[4*i+3]=step[i];
     }
 }
+// Transpose bounded tiles, including the three saved convolution samples.
+// QKV is a view: its row stride must skip the gate projection.
+void append_prompt(ggml_tensor* dst,int ith,int nth,void*) {
+    const auto* prev=static_cast<const float*>(dst->src[0]->data);
+    const auto* step=static_cast<const float*>(dst->src[1]->data);
+    auto* out=static_cast<float*>(dst->data);
+    const int64_t width=dst->ne[0],channels=dst->ne[1],count=width-3;
+    const size_t stride=dst->src[1]->nb[1]/sizeof(float);
+    const int64_t end=channels*(ith+1)/nth;
+    for(int64_t base=channels*ith/nth;base<end;base+=32) {
+        const int64_t last=std::min(base+32,end);
+        for(int64_t i=base;i<last;++i) std::copy_n(prev+3*i,3,out+width*i);
+        for(int64_t t=0;t<count;t+=16) {
+            const int64_t stop=std::min(t+16,count);
+            for(int64_t i=base;i<last;++i)
+                for(int64_t j=t;j<stop;++j) out[width*i+j+3]=step[stride*j+i];
+        }
+    }
+}
 struct Builder {
     std::shared_ptr<model::LoadedModel> model;
     std::shared_ptr<exec::Graph> graph;
@@ -160,6 +179,7 @@ struct Builder {
     ggml_tensor* identity = nullptr;
     fusion::Mode fuse = fusion::Mode::off;
     exec::Packed* packed = nullptr;
+    bool panel=false;
     std::int64_t p(const char* key) { return model->assets.definition.parameters.at(key); }
     ggml_tensor* weight(const std::string& name, const std::string& role="base") {
         const auto id=role+":"+name;
@@ -394,6 +414,12 @@ struct Builder {
             ggml_tensor* args[]={oldconv,qkv};
             convinput=ggml_custom_4d(c,GGML_TYPE_F32,4,channels,1,1,args,2,append_channels,GGML_N_TASKS_MAX,nullptr);
             ggml_set_name(convinput,"gsq.append");
+        } else if(panel && kernel==4 && oldconv->type==GGML_TYPE_F32 && oldconv->ne[0]==3 &&
+                  oldconv->ne[1]==channels && ggml_is_contiguous(oldconv) && qkv->type==GGML_TYPE_F32 &&
+                  qkv->nb[0]==sizeof(float) && qkv->nb[1]%sizeof(float)==0 && qkv->ne[0]==channels && qkv->ne[1]==n) {
+            ggml_tensor* args[]={oldconv,qkv};
+            convinput=ggml_custom_4d(c,GGML_TYPE_F32,n+3,channels,1,1,args,2,append_prompt,GGML_N_TASKS_MAX,nullptr);
+            ggml_set_name(convinput,"gsq.append_prompt");
         } else convinput=ggml_concat(c,oldconv,ggml_transpose(c,qkv),0);
         auto* last=ggml_view_2d(c,convinput,kernel-1,channels,convinput->nb[1],n*sizeof(float));
         take(graph->bind_state_write(state->convolution,ggml_cpy(c,last,oldconv)));
@@ -591,6 +617,9 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
             r.observe.empty() && r.plan_mode==PlanMode::automatic && fuse==fusion::Mode::exact;
         const char* dense=std::getenv("EDGE0_W4_DENSE");
         const bool use_pack=decode && dense && *dense;
+        const auto* panel=std::getenv("EDGE0_GSQ_PANEL");
+        const bool batch_prompt=!decode && n>=8 && panel && panel[0]=='1' && !panel[1] &&
+            ggml_backend_get_default_buffer_type(backend->handle())==ggml_backend_cpu_buffer_type();
         std::shared_ptr<exec::Packed> pack;
         if(use_pack) {
             if(history || model->numa || model->assets.indexes.count("lora") || teacher.is_open() || !r.observe.empty() ||
@@ -649,6 +678,7 @@ Result<std::unique_ptr<ForwardResult>> forward_qwen4(const std::shared_ptr<model
             Builder b{model,graph,c,r,kv,states,{}, {},n,float(d.numeric_parameters.at("qwen4exp.attention.layer_norm_rms_epsilon")),positions,causal,nullptr,{}, {}};
             if(joined) b.rows=take(graph->input("rows",{GGML_TYPE_I64,{n}}));
             b.packed=pack.get();
+            b.panel=batch_prompt;
             b.fuse=fuse;
             ggml_tensor* x;
             if(!first) {
