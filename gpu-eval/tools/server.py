@@ -9,11 +9,12 @@ EXE=ROOT/'vkbuild/bin/llama-server.exe'
 RUN.mkdir(exist_ok=True)
 @contextlib.contextmanager
 def server(mode,ctx=135168,layers=99,log='server',ubatch=512):
-    assert mode in ('rapid','gsq')
+    assert mode in ('rapid','gsq','bfple')
+    ple=DATA/'upstream/ngram/Qwen4-35B-A3B-ngram-BF16.gguf' if mode=='bfple' else MODEL/'ple.gguf'
     with socket.socket() as s:
         s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     addr=f'http://127.0.0.1:{port}'
-    cmd=[str(EXE),'-m',str(MODEL/'base.gguf'),'--ple',str(MODEL/'ple.gguf'),'-dev','Vulkan0',
+    cmd=[str(EXE),'-m',str(MODEL/'base.gguf'),'--ple',str(ple),'-dev','Vulkan0',
         '-ngl',str(layers),'-c',str(ctx),'-np','1','-b','512','-ub',str(ubatch),'-t','10','--fit','off',
         '--host','127.0.0.1','--port',str(port),'--no-mmproj','--no-warmup','--jinja','--reasoning','on',
         '--reasoning-effort','xhigh','--no-context-shift','--ctx-checkpoints','0','--cache-ram','0',

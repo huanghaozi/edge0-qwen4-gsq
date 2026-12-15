@@ -29,6 +29,7 @@ def main():
         run('selftest.py')
         run('tasks.py')
         if active():run('check_prompts.py')
+    elif op=='recheck':run('recheck.py')
     elif op=='probe':
         if active():print('请在队列停止后单独运行性能测试。');return
         for mode in ('gsq','rapid'):run('server.py',mode,'135168','99')

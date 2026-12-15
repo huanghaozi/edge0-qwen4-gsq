@@ -63,17 +63,21 @@ def generate(s,u,messages,seed,ident):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--verify',action='store_true')
+    p.add_argument('--with-upstream',action='store_true',help='同时比较 IQ2_S 配 BF16 n-gram 表')
     p.add_argument('--limit',type=int,help='每种模式在完整固定顺序中执行到第几条')
     a=p.parse_args()
     lock=socket.socket();lock.bind(('127.0.0.1',56184))
     if a.verify:verify()
+    if a.with_upstream:
+        from upstream import UP,SHA
+        if digest(UP)!=SHA:raise RuntimeError('上游 BF16 表文件校验失败')
     from tasks import tasks,check,grade,COUNT,N,extract_code,LMStyle
     questions=tasks();check(questions)
     jobs=list(schedule(COUNT,N))
     assert len(jobs)==1419 and len(set(jobs))==1419
     root=RUN/'private';root.mkdir(exist_ok=True)
     binary=digest(EXE.with_name('llama.dll'))
-    modes=['rapid','gsq']
+    modes=['rapid','gsq']+(['bfple'] if a.with_upstream else [])
     # 首先逐题配对，之后每六次切换，首尾同模式合并。
     jobs=jobs[:a.limit]
     batches=[[jobs[i]] for i in range(min(3,len(jobs)))]+[jobs[i:i+6] for i in range(3,len(jobs),6)]

@@ -12,6 +12,9 @@ def tests():
         mode=mode,score=int(mode=='gsq'),usage={'completion_tokens':42},seconds=1,finish='stop')
         for k,i,j,seed in jobs for mode in ['rapid','gsq']]
     assert render(rows).count('| -100.00 |')==3
+    up=[dict(r,mode='bfple',score=0) for r in rows if r['mode']=='gsq']
+    extra=render(rows+up)
+    assert extra.count('| +100.00 |')==3 and '4257 / 4257' in extra
     rows[0]['score']=None
     assert render(rows).count('| -100.00 |')==2
     broken=rows[2:4]

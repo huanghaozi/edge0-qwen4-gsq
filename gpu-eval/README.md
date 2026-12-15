@@ -6,7 +6,7 @@
 
 ## 操作入口
 
-已配置的本机可直接使用下列入口。新机器先从 [GitHub Release](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/tag/v0.3.15-gpu-eval) 取得带程序的压缩包，解压到可写目录，安装 uv、支持 Vulkan 的驱动及 MSVC 运行库，并在 [GPQA 官方页](https://huggingface.co/datasets/Idavidrein/gpqa) 获得授权。准备脚本通过本机 Hugging Face 登录读取受限数据。若没有登录，可使用 Hugging Face CLI 登录。请为权重、环境和缓存留出约 50 GB 以上磁盘空间。
+已配置的本机可直接使用下列入口。新机器先从 [GitHub Release](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/tag/v0.3.15-gpu-eval) 取得带程序的压缩包，解压到可写目录。如需 08 或 09，可将同一发布页的附加脚本包解压到相同位置。请安装 uv、支持 Vulkan 的驱动及 MSVC 运行库，并在 [GPQA 官方页](https://huggingface.co/datasets/Idavidrein/gpqa) 获得授权。准备脚本通过本机 Hugging Face 登录读取受限数据。若没有登录，可使用 Hugging Face CLI 登录。请为权重、环境和缓存留出约 50 GB 以上磁盘空间。
 
 | 双击入口 | 作用 |
 |---|---|
@@ -18,6 +18,10 @@
 | 05-数据和评分自检.cmd | 验证 W4 侧车、测试集、任务顺序、评分器、配对统计。服务运行时另查 403 条提示长度 |
 | 06-显卡两模式测速.cmd | 在空闲时对两种模式运行相同的合成问题，最多各 256 个 token，显示服务计时 |
 | 07-从源码编译.cmd | 可选。下载固定 llama.cpp 源码并安装补丁，要求 VS 2022 Community C++、Vulkan SDK、CMake、Ninja 和 uv |
+| 08-加入发布方BF16表对照.cmd | 可选。另取约 41 GB 原始 BF16 n-gram 表，增加 IQ2_S 搭配该表的第三组。继续使用原来两组的进度，三组合计 4,257 份。以后用 08 继续三组，01 只跑前两组 |
+| 09-复核已保存答案.cmd | 用 LightEval 重新判定已完成的回答，并复查代码提取和提示哈希。只输出汇总 |
+
+发布方用 BF16 n-gram 表。报告中的 gsq 和 rapid 共用 Q8_0 表，比较两者以估计解码近似损失。额外的 bfple 组使用 IQ2_S 主模型和发布方原始 BF16 表。将 gsq 与 bfple 比较可观察换表的影响，将 rapid 与 bfple 比较可观察整个平板方案的变化。bfple 仍然是量化主模型，与下表的 Qwen4 BF16 基座不同。
 
 默认先查找 E:/e0-q4gsq-q8/base.gguf 和同级 ple.gguf，也可通过 GSQ_MODEL 指定两文件所在目录。没有现成模型时下载到 data/model。W4 位于 data/q8-dense.w4。这里的 ple.gguf 必须是上游原始 GGUF，在 ARM 上换过头的版本不能直接用。请保持窗口、计算机和独显运行。两种模式总共要生成 2,838 份长答案，耗时受思考长度影响。
 
