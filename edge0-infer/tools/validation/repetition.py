@@ -113,6 +113,19 @@ def review(text, path):
     return dict(body_sentences=len(parts),review_candidates=candidates)
 
 
+def reviewed(path):
+    with path.open(encoding='utf-8-sig', newline='') as f:
+        rows=list(csv.DictReader(f))
+    if not rows or any(row['序号']!=str(i) or row['人工结论'] not in ('复读','非复读','截断')
+                       for i,row in enumerate(rows,1)):
+        raise ValueError('请按顺序保留全部原句并完成逐句标注。只有高度相近且信息增量很小才标为复读。')
+    n=sum(row['人工结论']!='截断' for row in rows)
+    if not n:
+        raise ValueError('没有可复核的完整句')
+    repeated=[int(row['序号']) for row in rows if row['人工结论']=='复读']
+    return dict(完整句=n,复读句号=repeated,复读句数=len(repeated),复读率=len(repeated)/n)
+
+
 def analyze_run(stdout, lines, budget):
     from tablet import fields
     data, = [json.loads(s) for s in lines if s.startswith('{') and '"generated_count"' in s]
@@ -156,5 +169,8 @@ if __name__=='__main__':
     from pathlib import Path
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('answers',nargs='+',type=Path)
-    for path in p.parse_args().answers:
-        print(json.dumps(dict(answer=path.name,**metrics(path.read_text(encoding='utf8'))),ensure_ascii=False))
+    p.add_argument('--reviewed',action='store_true',help='汇总逐句人工复核后的 review.csv')
+    args=p.parse_args()
+    for path in args.answers:
+        stats=reviewed(path) if args.reviewed else metrics(path.read_text(encoding='utf8'))
+        print(json.dumps(dict(answer=path.name,**stats),ensure_ascii=False))

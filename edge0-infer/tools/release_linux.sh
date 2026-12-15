@@ -61,6 +61,7 @@ package() {
     "$pkg/tablet.sh" full --rapid --runs 1 --dry-run
     "$pkg/tablet.sh" full-long --rapid --bank /not-read --context 8192 --max-tokens 1536 --dry-run
     "$pkg/tablet.sh" full-long --w4 --prompt-file /not-read --no-panel --dry-run
+    python3 -B -S "$pkg/tools/validation/repetition.py" --help
     "$pkg/tablet.sh" full-check --rapid --no-screen --f32-router --dry-run
     "$pkg/tablet.sh" full-bank --w4 --cases A001 B001 --dry-run
     "$pkg/tablet.sh" full --dry-run

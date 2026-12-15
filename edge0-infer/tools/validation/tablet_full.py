@@ -202,7 +202,7 @@ def main():
         note(f"重复 12 字窗口 {ratio('rep12')}，重复 4 词元窗口 {ratio('token_rep4')}，"
              f"连续循环占比 {ratio('loop_rate')}，最长循环 {stats['longest_loop']} 字。")
         note(f"正文 {stats['body_sentences']} 句，提示复核 {stats['review_candidates']} 句。"
-             '请查看 review.csv 和原文，核对套话、句式复用与无新增内容的重述。候选数不能直接当作复读率。')
+             '请逐句复核 review.csv 和原文。只有高度相近且几乎不增加信息才计入复读。候选数不能直接当作复读率。')
         if stats['stop'] in ('length','capacity'):
             why = '总上下文' if stats['stop']=='capacity' else '输出'
             note(f'触及{why}上限，需检查答案是否写完，无法观察上限之后的行为。')

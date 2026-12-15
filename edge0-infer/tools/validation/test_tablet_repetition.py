@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from repetition import analyze_run, loops, metrics, normalize, prompt, review, windows
+from repetition import analyze_run, loops, metrics, normalize, prompt, review, reviewed, windows
 
 
 class RepetitionTests(unittest.TestCase):
@@ -53,6 +53,9 @@ class RepetitionTests(unittest.TestCase):
             out=Path(tmp)/'review.csv'
             self.assertEqual(review(text,out),dict(body_sentences=3,review_candidates=1))
             self.assertIn('结合…判定',out.read_text(encoding='utf-8-sig'))
+            self.assertRaises(ValueError,reviewed,out)
+            out.write_text('序号,人工结论\n1,非复读\n2,非复读\n3,复读\n4,截断\n',encoding='utf8')
+            self.assertEqual(reviewed(out)['复读率'],1/3)
 
 
 if __name__=='__main__':
