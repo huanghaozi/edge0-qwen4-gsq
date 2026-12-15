@@ -132,7 +132,9 @@ def analyze_run(stdout, lines, budget):
     ids, = [json.loads(s.split(' ',1)[1]) for s in lines if s.startswith('GSQ_GENERATED ')]
     if (not data['input_complete'] or not data['state_valid'] or data['reused_tokens'] or
             not 0 < data['budget_peak'] <= budget or data['stop_reason'] not in ('length','end_of_generation','capacity') or
-            data['generated_count']!=len(ids) or any(type(t)!=int or not 0<=t<data['vocabulary'] for t in ids)):
+            data['tail_is_end'] != (data['stop_reason']=='end_of_generation') or
+            data['generated_count']+int(data['tail_is_end'])!=len(ids) or
+            any(type(t)!=int or not 0<=t<data['vocabulary'] for t in ids)):
         raise ValueError('请求未完成、复用了缓存或生成编号不匹配')
     pre = fields(lines,'GSQ_PROFILE phase=prefill ')
     decode = fields(lines,'GSQ_PROFILE phase=decode ')
@@ -141,7 +143,7 @@ def analyze_run(stdout, lines, budget):
         raise ValueError('计时无效')
     score = metrics(stdout.read_text(encoding='utf8'), ids[:-1] if data['tail_is_end'] else ids)
     return dict(input_tokens=data['input_count'], prefill_s=t, prefill_tok_s=data['input_count']/t,
-                generated=len(ids), stop=data['stop_reason'], decode_s=d, decode_steps=int(decode['steps']),
+                generated=data['generated_count'], stop=data['stop_reason'], decode_s=d, decode_steps=int(decode['steps']),
                 decode_tok_s=int(decode['steps'])/d if d else None, prefill_reads=int(pre['storage_read_bytes']),
                 peak=data['budget_peak'], **score)
 

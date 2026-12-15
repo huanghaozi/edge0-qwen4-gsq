@@ -35,11 +35,12 @@ class RepetitionTests(unittest.TestCase):
             lines=['GSQ_PROFILE phase=prefill wall_s=3 storage_read_bytes=42',
                    'GSQ_PROFILE phase=decode wall_s=1 steps=5',
                    json.dumps(dict(input_complete=True,state_valid=True,reused_tokens=0,
-                                   budget_peak=5,stop_reason='end_of_generation',generated_count=6,
+                                   budget_peak=5,stop_reason='end_of_generation',generated_count=5,
                                    vocabulary=10,input_count=300,tail_is_end=True)),
                    'GSQ_GENERATED [1,1,1,1,1,9]']
             result=analyze_run(root/'A001',lines,5)
             self.assertEqual(result['prefill_tok_s'],100)
+            self.assertEqual(result['generated'],5)
             self.assertEqual(result['token_rep4'],.5)
             self.assertRaises(ValueError,analyze_run,root/'A001',lines,4)
             lines[-1]='GSQ_GENERATED [1]'
