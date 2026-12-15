@@ -4,6 +4,12 @@
 
 [编译好的 Linux 发行包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases) · [可选预测头](https://huggingface.co/huanghaozi/edge0-qwen4-gsq-prerouter) · [上游主模型](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · [配置参考](edge0-infer/docs/configuration.md)
 
+## v0.3.15 GPU 评测预览
+
+[Windows Vulkan 显卡评测工具和中文说明](gpu-eval/README.md) · [下载带程序的预览包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/tag/v0.3.15-gpu-eval)
+
+对比 Rapid 与原版 GSQ-RCO IQ2_S 的 GPQA-Diamond、AIME25 和 LiveCodeBench v6。每组 403 道题，共 1,419 份回答。完整长推理分数待测，现有 Linux ARM 安装与测速入口不变。
+
 ## v0.3.14 平板长文预填充和复读检查
 
 [通用 ARM64 发行包](https://github.com/huanghaozi/edge0-qwen4-gsq/releases/download/v0.3.14/edge0-gsq-linux-aarch64.tar.gz)新增批量矩阵乘和卷积历史并行拼接。准备 W4 文件后，运行 `bash tablet.sh full-long --rapid --prompt-file /storage/long.txt`，自动记录预填充时间、连续循环、重复字串与 token 窗口、截断及完整回答。加 `--no-panel` 对照旧路径。详见[中文说明](edge0-infer/tablet.zh-CN.md)。

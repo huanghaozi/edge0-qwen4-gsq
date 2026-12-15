@@ -1,0 +1,13 @@
+.eval/
+runs/
+data/
+src/
+original/
+vkbuild/
+LiveCodeBench/
+lighteval/
+__pycache__/
+*.pyc
+*.log
+*.tar.gz
+*.part
